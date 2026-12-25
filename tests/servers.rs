@@ -1,0 +1,481 @@
+//! Integration tests against real servers. See tests/servers.sh.
+
+use burrow::{
+    config::*,
+    db::{meta::*, *},
+    export::{self, Format},
+    sql::Dialect,
+    ssh::{self, Tunnels},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+fn cfg(d: Dialect, port: u16) -> ConnConfig {
+    ConnConfig {
+        id: format!("{d:?}{port}{:?}", std::thread::current().id()),
+        dialect: d,
+        host: "127.0.0.1".into(),
+        port,
+        user: if d == Dialect::Postgres { "postgres" } else { "root" }.into(),
+        ..Default::default()
+    }
+}
+fn pg() -> ConnConfig {
+    cfg(Dialect::Postgres, 55432)
+}
+fn my() -> ConnConfig {
+    cfg(Dialect::MySql, 53306)
+}
+fn maria() -> ConnConfig {
+    cfg(Dialect::MySql, 53307)
+}
+fn secrets(c: &ConnConfig, ssh: &str) -> Secrets {
+    let p = if c.dialect == Dialect::Postgres { "pgpass" } else { "mypass" };
+    Secrets { db_password: p.into(), ssh_secret: ssh.into() }
+}
+fn session(c: ConnConfig, db: &str) -> Arc<Session> {
+    let s = secrets(&c, "");
+    Session::new(Arc::new(c), s, db, false, Default::default())
+}
+/// A fresh database for one test.
+async fn scratch(c: ConnConfig, name: &str) -> Arc<Session> {
+    let admin = session(c.clone(), "");
+    for q in [format!("DROP DATABASE IF EXISTS {name}"), format!("CREATE DATABASE {name}")] {
+        admin.run(&q, 1).await.pop().unwrap().result.unwrap();
+    }
+    session(c, name)
+}
+async fn ok(s: &Session, sql: &str) -> Vec<Output> {
+    let mut out = vec![];
+    for o in s.run(sql, 500).await {
+        out.extend(o.result.unwrap_or_else(|e| panic!("{e}\n{}", o.sql)));
+    }
+    out
+}
+async fn err(s: &Session, sql: &str) -> DbError {
+    match s.run(sql, 500).await.pop().unwrap().result {
+        Err(Error::Db(e)) => e,
+        r => panic!("expected an error: {r:?}"),
+    }
+}
+fn rows(o: &Output) -> &ResultSet {
+    match o {
+        Output::Rows(r) => r,
+        o => panic!("expected rows: {o:?}"),
+    }
+}
+fn cells(r: &ResultSet, row: usize) -> Vec<Option<&str>> {
+    (0..r.columns.len()).map(|c| r.get(row, c)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pg_types_and_limits() {
+    let s = scratch(pg(), "t_types").await;
+    let o = ok(&s, "create type mood as enum ('ok','sad'); \
+        select 1::int, 12345678901234567890.123::numeric, null::text, ''::text, 'é😀'::text, true, '{1,2}'::int[], \
+        '{\"a\": 1}'::jsonb, '\\xdeadbeef'::bytea, '2024-02-03 04:05:06.789'::timestamp, 'sad'::mood, \
+        '1 day 2 hours'::interval, int4range(1,5), row(1,'x'), '10.0.0.1'::inet, 'NaN'::float8, '00000000-0000-0000-0000-000000000001'::uuid").await;
+    let r = rows(&o[1]);
+    assert_eq!(cells(r, 0), ["1", "12345678901234567890.123", "\0", "", "é😀", "t", "{1,2}", "{\"a\": 1}", "\\xdeadbeef",
+        "2024-02-03 04:05:06.789", "sad", "1 day 02:00:00", "[1,5)", "(1,x)", "10.0.0.1", "NaN",
+        "00000000-0000-0000-0000-000000000001"].map(|v| (v != "\0").then_some(v)));
+    assert!(r.columns[0].numeric && r.columns[10].type_name == "mood");
+
+    // A huge result returns promptly and is cut at the limit.
+    let o = ok(&s, "select * from generate_series(1, 2000000) g -- trailing comment").await;
+    assert!(rows(&o[0]).truncated && rows(&o[0]).rows() == 500);
+    // Evaluated lazily, so only the rows we fetch are ever produced.
+    let t = Instant::now();
+    let o = ok(&s, "select generate_series(1, 2000000000)").await;
+    assert!(rows(&o[0]).truncated && t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let o = ok(&s, "select 1 limit 500; (select 1) union (select 2) order by 1; table pg_am; values (1),(2); show server_version; select from pg_am").await;
+    assert_eq!(rows(&o[1]).rows(), 2);
+    assert!(!rows(&o[0]).truncated && rows(&o[3]).rows() == 2 && rows(&o[4]).rows() == 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pg_writes_errors_transactions() {
+    let s = scratch(pg(), "t_txn").await;
+    let o = ok(&s, "create table t(id int primary key, v text); insert into t select g, 'x' from generate_series(1,1000) g; \
+        insert into t values (2000,'r') returning id; update t set v='y' where id<=10; \
+        with d as (delete from t where id=2000 returning *) select * from d; select count(*) from t").await;
+    assert!(matches!(o[1], Output::Affected(1000)) && matches!(o[3], Output::Affected(10)));
+    assert_eq!(rows(&o[2]).text(0, 0), "2000");
+    assert_eq!(rows(&o[5]).text(0, 0), "1000");
+    // RETURNING more rows than the limit must still commit everything.
+    let o = s.run("insert into t select g, 'z' from generate_series(5001,7000) g returning id", 100).await;
+    assert!(matches!(&o[0].result, Ok(v) if rows(&v[0]).truncated));
+    assert_eq!(rows(&ok(&s, "select count(*) from t").await[0]).text(0, 0), "3000");
+
+    // Error positions point into the statement, after multi-byte text too.
+    let q = "select 'é', nope from t";
+    assert_eq!(err(&s, q).await.position, Some(q.find("nope").unwrap()));
+    let e = err(&s, "select 1/0 from t").await;
+    assert_eq!(e.code, "22012");
+    assert_eq!(s.txn(), Txn::Idle);
+    let out = s.run("select 1; selec 2; select 3", 10).await;
+    assert_eq!((out.len(), out[1].offset), (2, 10));
+
+    ok(&s, "begin; update t set v='tx' where id=1; select * from t").await;
+    assert_eq!(s.txn(), Txn::Open);
+    err(&s, "select nope").await;
+    assert_eq!(s.txn(), Txn::Failed);
+    ok(&s, "rollback").await;
+    assert_eq!(s.txn(), Txn::Idle);
+    assert_eq!(rows(&ok(&s, "select v from t where id=1").await[0]).text(0, 0), "y");
+    ok(&s, "vacuum t; create index concurrently i on t(v); create table t2 as select * from t; select * into t3 from t; explain select * from t").await;
+    let o = s.run("do $$ begin raise notice 'hello; %', 5; end $$", 1).await;
+    assert_eq!(o[0].notices, ["NOTICE: hello; 5"]);
+    assert!(err(&s, "copy t from stdin").await.message.contains("psql"));
+    ok(&s, "select 1").await;
+}
+
+async fn cancels(s: Arc<Session>, slow: &'static str) {
+    ok(&s, "select 1").await;
+    let s2 = s.clone();
+    let t = Instant::now();
+    let h = tokio::spawn(async move { s2.run(slow, 10).await.pop().unwrap().result });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    s.cancel().await;
+    let r = h.await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    println!("{r:?}");
+    assert_eq!(rows(&ok(&s, "select 7").await[0]).text(0, 0), "7", "usable after cancel");
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn cancel_pg() {
+    cancels(session(pg(), ""), "select pg_sleep(20)").await;
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn cancel_my() {
+    cancels(session(my(), ""), "select benchmark(100000000000, md5('a'))").await;
+}
+
+async fn mysql_suite(c: ConnConfig, name: &str) {
+    let s = scratch(c, name).await;
+    let o = ok(&s, "create table t(id bigint unsigned auto_increment primary key, v varchar(50), b varbinary(8), f bit(9), \
+          d decimal(20,4), dt datetime(3), e enum('a','b'), j json, bl blob, tx text, y date) character set utf8mb4; \
+        insert into t values (18446744073709551614,'é😀',x'00ff',b'100000001',1234.5,'2024-02-03 04:05:06.789','b','{\"a\":1}','abc','txt','2024-01-01'), \
+          (1,null,null,null,null,null,null,null,null,'',null); \
+        select * from t order by id desc; update t set v='q' where id=1").await;
+    assert!(matches!(o[1], Output::Affected(2)));
+    let r = rows(&o[2]);
+    assert_eq!(cells(r, 0).into_iter().map(|c| c.unwrap().replace(": ", ":")).collect::<Vec<_>>(),
+        ["18446744073709551614", "é😀", "0x00FF", "257", "1234.5000", "2024-02-03 04:05:06.789", "b", "{\"a\":1}", "0x616263", "txt", "2024-01-01"]);
+    assert_eq!(cells(r, 1)[1], None);
+    assert_eq!(cells(r, 1)[9], Some(""));
+
+    ok(&s, "create table big(a int); insert into big with recursive n as (select 1 a union all select a+1 from n where a<1000) select a from n").await;
+    let o = s.run("select * from big; select x.a from big x, big y, big z limit 900000000; select count(*) from big; insert into big select * from big; select count(*) from big", 100).await;
+    let n: Vec<_> = o.iter().map(|o| rows_or_none(&o.result)).collect();
+    assert_eq!(n, [Some((100, true)), Some((100, true)), Some((1, false)), None, Some((1, false))]);
+    let Ok(v) = &o[4].result else { panic!() };
+    assert_eq!(rows(&v[0]).text(0, 0), "2000", "limits must not affect INSERT ... SELECT");
+
+    let o = ok(&s, "DELIMITER //\ncreate procedure p() begin select 1 a; select 2 b, 3 c; update t set v='z' where id=1; end//\nDELIMITER ;\ncall p(); select 5").await;
+    assert_eq!(o.len(), 4, "{o:?}");
+    assert_eq!((rows(&o[1]).text(0, 0), rows(&o[2]).text(0, 1), rows(&o[3]).text(0, 0)), ("1", "3", "5"));
+
+    ok(&s, "begin; update t set v='tx' where id=1").await;
+    assert_eq!(s.txn(), Txn::Open);
+    ok(&s, "rollback").await;
+    assert_eq!(s.txn(), Txn::Idle);
+    assert_eq!(err(&s, "select * from missing").await.code, "1146");
+    ok(&s, "show tables; explain select * from t; describe t; use mysql; select 1").await;
+
+    // Values survive a trip through an edit, including quotes and backslashes.
+    let s = Session::new(s.config.clone(), secrets(&s.config, ""), name, true, Default::default());
+    let info = table(&s, name, "t").await.unwrap();
+    assert_eq!(info.key, ["id"]);
+    let rs = s.query("select * from t order by id").await.unwrap();
+    let nasty = "a'\\'; drop table t; -- \"%_\n\t";
+    let up = |set: Vec<(&str, Option<&str>)>| Change::Update { row: 0, set: set.into_iter().map(|(a, b)| (a.into(), b.map(Into::into))).collect() };
+    let sql = change_sql("`t`", &rs.columns, &rs, &info.key, &up(vec![("v", Some(nasty)), ("b", Some("0xDEAD")), ("f", Some("5")), ("d", None)]), Dialect::MySql).unwrap();
+    // Twice: the second changes nothing but still matches its row.
+    s.apply(&[sql.clone(), sql]).await.unwrap();
+    let rs = s.query("select v, hex(b), f+0, d from t order by id").await.unwrap();
+    assert_eq!(cells(&rs, 0), [Some(nasty), Some("DEAD"), Some("5"), None]);
+
+    let all = schemas(&s, name).await.unwrap();
+    assert!(all[0].objects.iter().any(|o| o.name == "p" && o.kind == Kind::Routine));
+    for o in &all[0].objects {
+        assert!(ddl(&s, name, o).await.unwrap().to_uppercase().contains("CREATE"), "{o:?}");
+    }
+    assert!(databases(&s).await.unwrap().contains(&name.to_string()));
+}
+fn rows_or_none(r: &Result<Vec<Output>>) -> Option<(usize, bool)> {
+    match &r.as_ref().unwrap()[0] {
+        Output::Rows(r) => Some((r.rows(), r.truncated)),
+        _ => None,
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn mysql_all() {
+    mysql_suite(my(), "t_my").await;
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn mariadb_all() {
+    mysql_suite(maria(), "t_maria").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pg_catalog_edits_ddl() {
+    let s = scratch(pg(), "t_meta").await;
+    ok(&s, "create schema \"We ird\"; create sequence sq; \
+        create table \"We ird\".\"Par\"\"ent\"(a int, b text, primary key(a,b)); \
+        create table c(id serial primary key, a int, b text default 'it''s', g int generated always as (a*2) stored, u uuid not null unique, \
+          foreign key (a,b) references \"We ird\".\"Par\"\"ent\"(a,b)); comment on table c is 'hi; there'; comment on column c.b is 'note'; \
+        create index on c(lower(b)); create view v as select * from c; create materialized view mv as select 1 x; \
+        create function f(x int) returns int language sql as 'select 1'; create procedure pr() language sql as 'select 1'; \
+        create table nokey(x int); create table p(d date, n int) partition by range(d); create table p1 partition of p for values from ('2024-01-01') to ('2025-01-01'); \
+        create table bin(k bytea primary key, n numeric)").await;
+    let all = schemas(&s, "").await.unwrap();
+    let public = all.iter().find(|x| x.name == "public").unwrap();
+    for (n, k) in [("c", Kind::Table), ("v", Kind::View), ("mv", Kind::MatView), ("f", Kind::Routine), ("pr", Kind::Routine), ("sq", Kind::Sequence), ("p", Kind::Table)] {
+        assert!(public.objects.iter().any(|o| o.name == n && o.kind == k), "{n}");
+    }
+    let t = table(&s, "public", "c").await.unwrap();
+    assert_eq!(t.key, ["id"]);
+    assert!(t.columns[3].generated && t.columns[2].comment == "note" && t.columns[2].default.contains("it''s"));
+    assert_eq!(t.foreign_keys[0].ref_table, "Par\"ent");
+    assert_eq!(t.foreign_keys[0].ref_columns, ["a", "b"]);
+    assert_eq!(table(&s, "We ird", "Par\"ent").await.unwrap().key, ["a", "b"]);
+    assert!(table(&s, "public", "nokey").await.unwrap().key.is_empty());
+
+    // The DDL we show must recreate the objects elsewhere.
+    let s2 = scratch(pg(), "t_meta2").await;
+    ok(&s2, "create schema \"We ird\"").await;
+    for (sch, n) in [("We ird", "Par\"ent"), ("public", "sq"), ("public", "c_id_seq"), ("public", "c"), ("public", "v"), ("public", "mv"), ("public", "f"), ("public", "p"), ("public", "p1")] {
+        let o = all.iter().find(|x| x.name == sch).unwrap().objects.iter().find(|o| o.name == n).unwrap();
+        ok(&s2, &ddl(&s, sch, o).await.unwrap()).await;
+    }
+
+    ok(&s, "insert into \"We ird\".\"Par\"\"ent\" values (1,'q''\\'),(2,'z')").await;
+    let info = table(&s, "We ird", "Par\"ent").await.unwrap();
+    let full = "\"We ird\".\"Par\"\"ent\"";
+    let rs = s.query(&format!("select * from {full} order by a")).await.unwrap();
+    let mk = |c: Change| change_sql(full, &rs.columns, &rs, &info.key, &c, Dialect::Postgres).unwrap();
+    let good = [
+        mk(Change::Update { row: 0, set: vec![("b".into(), Some("n'\\w".into()))] }),
+        mk(Change::Delete { row: 1 }),
+        mk(Change::Insert(vec![("a".into(), Some("3".into())), ("b".into(), Some("".into()))])),
+    ];
+    s.apply(&good).await.unwrap();
+    // Stale rows: everything rolls back.
+    let e = s.apply(&[mk(Change::Insert(vec![("a".into(), Some("9".into())), ("b".into(), Some("x".into()))])), good[0].clone()]).await;
+    assert!(e.unwrap_err().to_string().contains("matched 0 rows"));
+    let rs = s.query(&format!("select * from {full} order by a")).await.unwrap();
+    assert_eq!((rs.rows(), rs.text(0, 1), rs.text(1, 0)), (2, "n'\\w", "3"));
+    s.apply(&[change_sql("bin", &rs.columns, &rs, &[], &Change::Insert(vec![("k".into(), Some("\\x00ff".into()))]), Dialect::Postgres).unwrap()]).await.unwrap();
+    assert!(change_sql("nokey", &rs.columns, &rs, &[], &Change::Delete { row: 0 }, Dialect::Postgres).is_err());
+
+    // Export streams more rows than one batch.
+    let f = std::env::temp_dir().join(format!("rgtest-{}.csv", std::process::id()));
+    let n = export::to_file(&s, "select g, 'a,b' x from generate_series(1,4500) g", &f, Format::Csv, String::new()).await.unwrap();
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::remove_file(&f).unwrap();
+    assert_eq!((n, text.lines().count(), text.lines().last()), (4500, 4501, Some("4500,\"a,b\"")));
+}
+
+fn ssh_cfg(mut c: ConnConfig, auth: SshAuth, key: &str) -> ConnConfig {
+    c.host = if c.dialect == Dialect::Postgres { "rgtest-pg" } else { "rgtest-my" }.into();
+    c.port = if c.dialect == Dialect::Postgres { 5432 } else { 3306 };
+    c.ssh = SshConfig {
+        enabled: true,
+        host: "127.0.0.1".into(),
+        port: 52222,
+        user: "tunnel".into(),
+        auth,
+        key_path: format!("{}/{key}", std::env::var("RG_KEYS").unwrap()),
+    };
+    c
+}
+fn via(c: ConnConfig, secret: &str, t: &Arc<Tunnels>) -> Arc<Session> {
+    let s = secrets(&c, secret);
+    Session::new(Arc::new(c), s, "", false, t.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn ssh_tunnel() {
+    let hosts = std::env::var("BURROW_KNOWN_HOSTS").expect("run through tests/servers.sh");
+    let _ = std::fs::remove_file(&hosts);
+    let t: Arc<Tunnels> = Default::default();
+    let key = ssh_cfg(pg(), SshAuth::Key, "id_plain");
+    // First contact: refused until the user trusts the key.
+    match via(key.clone(), "", &t).ping().await {
+        Err(Error::UnknownHostKey(p)) => {
+            assert!(p.fingerprint.starts_with("SHA256:"));
+            ssh::trust(&p).unwrap();
+        }
+        r => panic!("{r:?}"),
+    }
+    let s = via(key.clone(), "", &t);
+    assert!(s.ping().await.unwrap().contains("PostgreSQL 16"));
+    assert!(via(ssh_cfg(my(), SshAuth::Password, ""), "tunnelpass", &t).ping().await.unwrap().starts_with("8.4"));
+    assert!(via(ssh_cfg(pg(), SshAuth::Key, "id_enc"), "keypass", &Default::default()).ping().await.is_ok());
+    assert!(via(ssh_cfg(pg(), SshAuth::Key, "id_rsa"), "", &Default::default()).ping().await.is_ok());
+    let e = |c: ConnConfig, p: &'static str| async move { via(c, p, &Default::default()).ping().await.unwrap_err().to_string() };
+    assert!(e(ssh_cfg(pg(), SshAuth::Key, "id_enc"), "").await.contains("passphrase"));
+    assert!(e(ssh_cfg(pg(), SshAuth::Key, "id_enc"), "bad").await.contains("passphrase"));
+    assert!(e(ssh_cfg(pg(), SshAuth::Password, ""), "bad").await.contains("wrong password"));
+    let mut c = key.clone();
+    c.host = "no-such-host".into();
+    let m = e(c, "").await;
+    assert!(m.contains("could not reach no-such-host"), "{m}");
+
+    // Large transfer and cancel through the tunnel, many sessions at once.
+    let r = s.query("select repeat('x', 1000) from generate_series(1, 20000)").await.unwrap();
+    assert_eq!(r.rows(), 20000);
+    cancels(s.clone(), "select pg_sleep(20)").await;
+    let many = (0..8).map(|_| { let s = via(key.clone(), "", &t); tokio::spawn(async move { s.ping().await.is_ok() }) });
+    for h in many.collect::<Vec<_>>() {
+        assert!(h.await.unwrap());
+    }
+
+    // A changed host key is a hard failure.
+    let text = std::fs::read_to_string(&hosts).unwrap();
+    let other = std::fs::read_to_string(format!("{}/id_plain.pub", std::env::var("RG_KEYS").unwrap())).unwrap();
+    std::fs::write(&hosts, format!("[127.0.0.1]:52222 {other}")).unwrap();
+    let m = e(key, "").await;
+    std::fs::write(&hosts, text).unwrap();
+    assert!(m.contains("CHANGED"), "{m}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn connection_modes_and_recovery() {
+    for tls in [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require] {
+        for c in [pg(), my()] {
+            let d = c.dialect;
+            let s = session(ConnConfig { tls, ..c }, "");
+            let q = if d == Dialect::Postgres { "select ssl from pg_stat_ssl where pid = pg_backend_pid()" } else { "show status like 'Ssl_cipher'" };
+            let r = s.query(q).await.unwrap_or_else(|e| panic!("{d:?} {tls:?} {e}"));
+            let on = if d == Dialect::Postgres { r.text(0, 0) == "t" } else { !r.text(0, 1).is_empty() };
+            assert_eq!(on, tls != TlsMode::Disable, "{d:?} {tls:?}");
+        }
+    }
+    // Self-signed certificates must not pass verification.
+    for c in [pg(), my()] {
+        assert!(session(ConnConfig { tls: TlsMode::Verify, ..c }, "").ping().await.is_err());
+    }
+    for c in [pg(), my()] {
+        let ro = session(ConnConfig { read_only: true, ..c.clone() }, if c.dialect == Dialect::MySql { "mysql" } else { "" });
+        let e = err(&ro, "create table zz(a int)").await;
+        assert!(e.message.to_lowercase().contains("read") , "{e:?}");
+        let mut bad = secrets(&c, "");
+        bad.db_password = "wrong".into();
+        let e = Session::new(Arc::new(c.clone()), bad, "", false, Default::default()).ping().await.unwrap_err();
+        println!("{e}");
+        let e = session(ConnConfig { port: 1, ..c.clone() }, "").ping().await.unwrap_err().to_string();
+        assert!(e.to_lowercase().contains("refused"), "{e}");
+
+        // Killed by an administrator: one clear error, then it reconnects.
+        let s = session(c.clone(), "");
+        let (id, kill) = if c.dialect == Dialect::Postgres { ("select pg_backend_pid()", "select pg_terminate_backend(ID)") } else { ("select connection_id()", "kill ID") };
+        let id = s.query(id).await.unwrap().text(0, 0).to_string();
+        ok(&session(c.clone(), ""), &kill.replace("ID", &id)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let first = s.ping().await;
+        println!("after kill: {first:?}");
+        assert!(s.ping().await.is_ok());
+    }
+}
+
+/// Editing the rows of a query, the same way on every server.
+async fn edits_results(s: Arc<Session>) {
+    let d = s.dialect();
+    ok(&s, "create table person(id int primary key, name varchar(50), city varchar(50), boss int); \
+        create table pet(id int primary key, name varchar(50)); create table nokey(a int); create view pv as select * from person; \
+        insert into person values (1,'Ann','Oslo',2),(2,'Bob','Rome',null),(3,'Cy','Oslo',1); insert into pet values (1,'Rex'); insert into nokey values (1)").await;
+    let get = async |q: &str| {
+        let o = ok(&s, q).await;
+        let rs = rows(&o[0]).clone();
+        let src = source(&s, q, &rs.columns).await;
+        (rs, src)
+    };
+    let set = |rs: &ResultSet, src: &Source, row: usize, name: &str, v: Option<&str>| {
+        change_sql(&src.table, &src.columns, rs, &src.key, &Change::Update { row, set: vec![(name.into(), v.map(Into::into))] }, d).unwrap()
+    };
+    let name = async |id: i32| ok(&s, &format!("select name from person where id={id}")).await.iter().map(|o| rows(o).text(0, 0).to_string()).next().unwrap();
+
+    // Aliases that lie about the column are seen through; expressions and repeats are locked.
+    let (rs, src) = get("select name as city, id as nr, city as name, upper(name) as id, name from person where id in (select id from person where id < 3) order by id desc").await;
+    let src = src.unwrap();
+    assert_eq!(src.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["name", "id", "city", "", "name"]);
+    assert_eq!(src.locked, [false, false, false, true, true]);
+    let up = set(&rs, &src, 0, "name", Some("Bo'b\\"));
+    s.apply(&[up.clone(), up]).await.unwrap(); // the second changes nothing but still matches
+    assert_eq!((name(1).await.as_str(), name(2).await.as_str()), ("Ann", "Bo'b\\"));
+
+    // Results that cannot be traced to one row of one table are refused.
+    for (q, why) in [
+        ("select name, city from person", "key column id"),
+        ("select * from nokey", "no primary key"),
+        ("select a.id, b.name from person a join person b on b.id = a.boss", "one table"),
+        ("select a.id, b.name from person a, person b", "one table"),
+        ("select id, name from person union all select id, name from pet", "one table"),
+        ("select * from (select a.id, b.name from person a join person b on b.id = a.boss) x", "one table"),
+        ("select 1 as id from person", "no column"),
+        ("select * from pv", ""),
+    ] {
+        let e = get(q).await.1.expect_err(q);
+        assert!(e.contains(why), "{q}: {e}");
+    }
+    let (_, src) = get("select id, (select p.name from person p where p.id = person.boss) as name from person").await;
+    assert_eq!(src.unwrap().locked, [false, true], "a scalar subquery reads another row");
+
+    // In an open transaction the edit joins it: nothing is committed behind the user's back.
+    let q = "select * from person where id = 3";
+    ok(&s, "begin; update person set city='Lima' where id=1").await;
+    let (rs, src) = get(q).await;
+    let src = src.unwrap();
+    assert_eq!(s.txn(), Txn::Open, "still open after a SELECT");
+    let up = set(&rs, &src, 0, "name", Some("tx"));
+    s.apply(&[up.clone()]).await.unwrap();
+    assert_eq!((s.txn(), name(3).await.as_str()), (Txn::Open, "tx"));
+    // A failing edit undoes only itself.
+    let bad = set(&rs, &src, 0, "id", Some("1"));
+    assert!(s.apply(&[set(&rs, &src, 0, "name", Some("half")), bad]).await.is_err());
+    assert_eq!((s.txn(), name(3).await.as_str()), (Txn::Open, "tx"));
+    ok(&s, "rollback").await;
+    assert_eq!(name(3).await, "Cy");
+    assert_eq!(rows(&ok(&s, "select city from person where id=1").await[0]).text(0, 0), "Oslo");
+
+    // Someone else deleted the row meanwhile.
+    ok(&s, "delete from person where id=3").await;
+    assert!(s.apply(&[up]).await.unwrap_err().to_string().contains("matched 0 rows"));
+    assert_eq!(s.txn(), Txn::Idle);
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn edits_results_pg() {
+    let s = scratch(pg(), "t_edit").await;
+    edits_results(s.clone()).await;
+    ok(&s, "create table g(id int generated always as identity primary key, a int, b int generated always as (a*2) stored); insert into g(a) values (1)").await;
+    let r = ok(&s, "select ctid, * from g").await;
+    let src = source(&s, "select ctid, * from g", &rows(&r[0]).columns).await.unwrap();
+    assert_eq!(src.locked, [true, true, false, true]);
+    ok(&s, "begin").await;
+    err(&s, "select nope").await;
+    assert!(s.apply(&["update g set a=5".into()]).await.unwrap_err().to_string().contains("Roll it back"));
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn edits_results_mysql() {
+    edits_results(scratch(my(), "t_edit").await).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn edits_results_mariadb() {
+    edits_results(scratch(maria(), "t_edit").await).await;
+}

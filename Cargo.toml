@@ -1,0 +1,42 @@
+[package]
+name = "burrow"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "A lightweight native PostgreSQL and MySQL client with SSH tunnels"
+
+[lib]
+name = "burrow"
+path = "src/lib.rs"
+
+[[bin]]
+name = "burrow"
+path = "src/main.rs"
+
+[dependencies]
+# Draws the Wayland title bar with the same buttons as GNOME and Ubuntu.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "glow", "wayland", "x11", "default_fonts", "system_fonts"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+keyring = "4.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+dirs = "7"
+libc = "0.2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"
