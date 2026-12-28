@@ -23,6 +23,12 @@ applications menu. `./install.sh --remove` uninstalls it. To run without install
 cargo run --release
 ```
 
+Exporting and importing whole databases uses the official tools, so install the ones you need:
+
+```bash
+sudo apt install postgresql-client mysql-client
+```
+
 ## Connect
 
 Press **+ Connection**, fill in the form and press **Test**.
@@ -46,6 +52,9 @@ key fingerprint; if the key changes later, the connection is refused.
   queries and views are read-only. In an open transaction the change waits for your commit.
 - **Table data**: edit cells, add and delete rows, filter, sort, page, follow foreign keys.
   Changes are collected and saved together: either all of them succeed or none is applied.
+- **Export a database** to a `.sql` script or a `.dump` file: right-click the database and pick
+  *Export database*. *Import .sql or .dump* in the same menu loads one back. Works through SSH
+  too, and can be stopped or left running in the background.
 - **Export** a table or query to CSV, JSON or SQL inserts, straight to disk, at any size.
 - **Safety**: asks before `DELETE` or `UPDATE` without `WHERE`, `DROP` and `TRUNCATE`;
   read-only connections; warns before closing with unsaved rows or an open transaction.

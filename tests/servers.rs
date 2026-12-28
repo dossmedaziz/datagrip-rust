@@ -321,6 +321,7 @@ async fn ssh_tunnel() {
     }
     let s = via(key.clone(), "", &t);
     assert!(s.ping().await.unwrap().contains("PostgreSQL 16"));
+    dump_over_ssh(&t).await;
     assert!(via(ssh_cfg(my(), SshAuth::Password, ""), "tunnelpass", &t).ping().await.unwrap().starts_with("8.4"));
     assert!(via(ssh_cfg(pg(), SshAuth::Key, "id_enc"), "keypass", &Default::default()).ping().await.is_ok());
     assert!(via(ssh_cfg(pg(), SshAuth::Key, "id_rsa"), "", &Default::default()).ping().await.is_ok());
@@ -542,4 +543,243 @@ async fn formatting_mysql() {
 #[ignore]
 async fn formatting_mariadb() {
     formatting_mysql_suite(maria()).await;
+}
+
+fn temp(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("burrow-test-{}-{name}", std::process::id()))
+}
+fn all(kind: dump::Kind) -> dump::Options {
+    dump::Options { kind, parts: dump::Parts::All, owners: false }
+}
+/// A dump without the lines that differ from run to run.
+fn stable(path: &std::path::Path) -> Vec<String> {
+    let t = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+    t.lines().filter(|l| !["\\restrict", "\\unrestrict", "-- Dump completed", "-- Host:", "-- MySQL dump", "-- MariaDB dump", "-- Dumping events for", "-- Dumping routines for"].iter().any(|p| l.starts_with(p))).map(String::from).collect()
+}
+
+/// Export, import into an empty database, export again: nothing may differ.
+async fn round_trip(from: ConnConfig, a: &str, b: &str, kinds: &[dump::Kind], tunnels: Option<(&str, Arc<Tunnels>)>) {
+    let open = |db: &str| match &tunnels {
+        Some((secret, t)) => Session::new(Arc::new(from.clone()), secrets(&from, secret), db, false, t.clone()),
+        None => session(from.clone(), db),
+    };
+    let p = dump::Progress::default();
+    let a_file = |end: &str| temp(&format!("{}{}{b}.{end}", from.host, from.port));
+    let want = a_file("want.sql");
+    let n = open(a).dump(&want, all(dump::Kind::Sql), &p).await.unwrap();
+    assert_eq!(n, std::fs::metadata(&want).unwrap().len());
+    for &k in kinds {
+        let (file, again) = (a_file(k.ext()), a_file("again.sql"));
+        open(a).dump(&file, all(k), &p).await.unwrap();
+        let admin = open("");
+        ok(&admin, &format!("DROP DATABASE IF EXISTS {b}")).await;
+        ok(&admin, &format!("CREATE DATABASE {b}")).await;
+        open(b).restore(&file, &p).await.unwrap_or_else(|e| panic!("{k:?}: {e}"));
+        open(b).dump(&again, all(dump::Kind::Sql), &p).await.unwrap();
+        let (x, y) = (stable(&want), stable(&again));
+        assert!(x.len() > 60, "{x:?}");
+        let differ = x.iter().zip(&y).find(|(x, y)| x != y);
+        assert!(differ.is_none() && x.len() == y.len(), "{k:?}: {differ:#?} {} {}", x.len(), y.len());
+        for f in [file, again] {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    std::fs::remove_file(want).unwrap();
+}
+
+const PG_SAMPLE: &str = r#"
+create type mood as enum ('happy', 'triste é');
+create table parent (id int generated always as identity primary key, name text not null default 'x;y', m mood, created timestamptz default now());
+create table child (id bigserial primary key, parent_id int references parent on delete cascade, data bytea, j jsonb, tags text[], price numeric(12,4), check (price > -1));
+create index child_j on child using gin (j);
+create function bump() returns trigger as $f$ begin new.name := new.name || '!'; return new; end; $f$ language plpgsql;
+create trigger t before insert on parent for each row execute function bump();
+create view v as select p.name, count(*) n from parent p left join child c on c.parent_id = p.id group by p.name;
+create materialized view mv as select 1 as one;
+comment on table parent is 'it''s a "comment" with \ and é';
+insert into parent(name, m) values ('tab	and
+newline \ back''slash', 'triste é'), (E'\\.', null), ('😀', 'happy');
+insert into child(parent_id, data, j, tags, price) values (1, '\x00ff5c', '{"a": "é\"\\"}', '{a,"b,c",null}', 1.5), (null, null, null, '{}', null);
+insert into child(parent_id, price) select 2, g from generate_series(1, 5000) g;
+create schema "Odd Schema";
+create table "Odd Schema"."Weird ""name""" ("Select" int, "é" text);
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn dump_pg() {
+    let s = scratch(pg(), "t_dump").await;
+    ok(&s, PG_SAMPLE).await;
+    round_trip(pg(), "t_dump", "t_dump2", &[dump::Kind::Sql, dump::Kind::Dump], None).await;
+
+    // Structure or data alone
+    let p = dump::Progress::default();
+    let f = temp("pg_parts.sql");
+    let mut o = all(dump::Kind::Sql);
+    o.parts = dump::Parts::Structure;
+    s.dump(&f, o, &p).await.unwrap();
+    let t = std::fs::read_to_string(&f).unwrap();
+    assert!(t.contains("CREATE TABLE public.parent") && !t.contains("COPY ") && !t.contains("OWNER TO"));
+    o.parts = dump::Parts::Data;
+    o.owners = true;
+    s.dump(&f, o, &p).await.unwrap();
+    let t = std::fs::read_to_string(&f).unwrap();
+    assert!(!t.contains("CREATE TABLE") && t.contains("COPY public.parent"));
+
+    // Importing over existing objects fails and changes nothing.
+    s.dump(&f, all(dump::Kind::Dump), &p).await.unwrap();
+    let e = s.restore(&f, &p).await.unwrap_err().to_string();
+    assert!(e.contains("already exists") && e.contains("empty database"), "{e}");
+
+    // A script that fails half way leaves nothing behind.
+    std::fs::write(&f, "create table halfway(a int);\ninsert into halfway values (1);\nselect nope;\n").unwrap();
+    let e = s.restore(&f, &p).await.unwrap_err().to_string();
+    assert!(e.starts_with("Line 3: ERROR") && e.contains("nope"), "{e}");
+    assert_eq!(rows(&ok(&s, "select to_regclass('halfway') is null").await[0]).text(0, 0), "t");
+
+    // So does an archive that is cut short.
+    s.dump(&f, all(dump::Kind::Dump), &p).await.unwrap();
+    let whole = std::fs::read(&f).unwrap();
+    std::fs::write(&f, &whole[..whole.len() / 2]).unwrap();
+    let empty = scratch(pg(), "t_dump3").await;
+    empty.restore(&f, &p).await.unwrap_err();
+    assert_eq!(rows(&ok(&empty, "select count(*) from pg_class where relname in ('parent', 'child')").await[0]).text(0, 0), "0");
+
+    // A read-only connection exports but refuses to import.
+    let mut c = pg();
+    c.read_only = true;
+    let ro = session(c, "t_dump");
+    ro.dump(&f, all(dump::Kind::Sql), &p).await.unwrap();
+    assert!(ro.restore(&f, &p).await.unwrap_err().to_string().contains("read-only"));
+
+    // A failed export leaves the old file alone.
+    std::fs::write(&f, "old").unwrap();
+    session(pg(), "no_such_db").dump(&f, all(dump::Kind::Sql), &p).await.unwrap_err();
+    let mut c = pg();
+    c.tls = TlsMode::Verify;
+    session(c, "t_dump").dump(&f, all(dump::Kind::Sql), &p).await.unwrap_err();
+    assert_eq!(std::fs::read(&f).unwrap(), b"old");
+    assert!(s.dump(std::path::Path::new("/no/such/dir/x.sql"), all(dump::Kind::Sql), &p).await.unwrap_err().to_string().contains("Cannot write"));
+    std::fs::remove_file(&f).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn dump_stops() {
+    let s = scratch(pg(), "t_dump_stop").await;
+    let f = temp("stop.sql");
+    let p = Arc::new(dump::Progress::default());
+    let after = |p: Arc<dump::Progress>| {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            p.stop();
+        })
+    };
+    std::fs::write(&f, "create table stopped(a int);\nselect pg_sleep(30);\n").unwrap();
+    let t = Instant::now();
+    after(p.clone());
+    assert!(matches!(s.restore(&f, &p).await, Err(Error::Cancelled)));
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!(rows(&ok(&s, "select to_regclass('stopped') is null").await[0]).text(0, 0), "t");
+    // Nothing goes on running on the server.
+    let left = "select count(*) from pg_stat_activity where datname = 't_dump_stop' and application_name = 'burrow-dump'";
+    assert_eq!(rows(&ok(&s, left).await[0]).text(0, 0), "0");
+
+    // An export waiting for a lock
+    ok(&s, "create table busy(a int); begin; lock table busy").await;
+    let other = session(pg(), "t_dump_stop");
+    let t = Instant::now();
+    after(p.clone());
+    assert!(matches!(other.dump(&f, all(dump::Kind::Dump), &p).await, Err(Error::Cancelled)));
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!(rows(&ok(&s, left).await[0]).text(0, 0), "0");
+    let mut part = f.clone().into_os_string();
+    part.push(".part");
+    assert!(!std::path::Path::new(&part).exists());
+    std::fs::remove_file(&f).unwrap();
+}
+
+const MY_SAMPLE: &str = r#"
+create table parent (id int auto_increment primary key, name varchar(200) not null default 'x;y', kind enum('a','b é'), b varbinary(20), bl longblob, d datetime(3), bits bit(5), j json) comment 'it''s é';
+create table child (id bigint unsigned auto_increment primary key, parent_id int, price decimal(12,4), constraint fk foreign key (parent_id) references parent(id) on delete cascade);
+create table `Odd ``name` (`select` int, `é` text);
+insert into parent(name, kind, b, bl, d, bits, j) values ('tab	and
+newline \\ back''slash', 'b é', x'00ff5c27', x'0001', '2020-01-02 03:04:05.678', b'10101', '{"a": "é"}'), ('😀', null, '', null, null, null, null);
+insert into child(parent_id, price) values (1, 1.5), (null, null);
+create view v as select p.name, count(*) n from parent p left join child c on c.parent_id = p.id group by p.name;
+DELIMITER //
+create procedure proc(in a int) begin declare x int; set x = a; select x; end//
+create function f(a int) returns int deterministic begin return a + 1; end//
+create trigger t before insert on parent for each row begin set new.name = concat(new.name, '!'); end//
+create event ev on schedule every 1 day do begin delete from child where id < 0; end//
+DELIMITER ;
+"#;
+
+async fn dump_mysql_suite(c: ConnConfig) {
+    let s = scratch(c.clone(), "t_dump").await;
+    ok(&s, "set global log_bin_trust_function_creators = 1").await;
+    ok(&s, MY_SAMPLE).await;
+    round_trip(c.clone(), "t_dump", "t_dump2", &[dump::Kind::Sql, dump::Kind::Dump], None).await;
+
+    let p = dump::Progress::default();
+    let f = temp(&format!("my{}.sql", c.port));
+    let mut o = all(dump::Kind::Sql);
+    o.parts = dump::Parts::Data;
+    s.dump(&f, o, &p).await.unwrap();
+    let t = std::fs::read_to_string(&f).unwrap();
+    assert!(!t.contains("CREATE") && t.contains("INSERT INTO `parent`"));
+    // Importing again replaces the tables.
+    s.dump(&f, all(dump::Kind::Sql), &p).await.unwrap();
+    ok(&s, "delete from parent").await;
+    s.restore(&f, &p).await.unwrap();
+    assert_eq!(rows(&ok(&s, "select count(*) from parent").await[0]).text(0, 0), "2");
+
+    std::fs::write(&f, "select 1;\nselect nope;\n").unwrap();
+    let e = s.restore(&f, &p).await.unwrap_err().to_string();
+    assert!(e.contains("nope") && e.contains("line 2"), "{e}");
+    std::fs::write(&f, "PGDMP xxx").unwrap();
+    assert!(s.restore(&f, &p).await.unwrap_err().to_string().contains("PostgreSQL dump"));
+    // Scripts must not be able to start programs.
+    let mark = temp(&format!("mark{}", c.port));
+    std::fs::write(&f, format!("select 1;\n\\! touch {}\n", mark.display())).unwrap();
+    let _ = s.restore(&f, &p).await;
+    assert!(!mark.exists());
+    std::fs::remove_file(&f).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn dump_mysql() {
+    dump_mysql_suite(my()).await;
+    for tls in [TlsMode::Disable, TlsMode::Require] {
+        let mut c = my();
+        c.tls = tls;
+        let f = temp("tls.sql");
+        session(c, "t_dump").dump(&f, all(dump::Kind::Sql), &Default::default()).await.unwrap();
+        std::fs::remove_file(&f).unwrap();
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn dump_mariadb() {
+    dump_mysql_suite(maria()).await;
+}
+
+/// Part of `ssh_tunnel`, which owns the known_hosts file.
+async fn dump_over_ssh(t: &Arc<Tunnels>) {
+    let small = "create table t(a int); insert into t values (1); create table t2(a int); create table t3(a int); create table t4(a int)";
+    for (c, sample) in [(pg(), PG_SAMPLE), (my(), small)] {
+        let s = scratch(c.clone(), "t_dump_ssh").await;
+        ok(&s, sample).await;
+        round_trip(ssh_cfg(c, SshAuth::Key, "id_plain"), "t_dump_ssh", "t_dump_ssh2", &[dump::Kind::Dump], Some(("", t.clone()))).await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn tells_mariadb_from_mysql() {
+    for (c, want) in [(pg(), false), (my(), false), (maria(), true)] {
+        let s = session(c, "");
+        assert_eq!(is_mariadb(&s).await.unwrap(), want);
+    }
 }

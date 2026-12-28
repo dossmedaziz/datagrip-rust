@@ -1,11 +1,12 @@
 use super::theme::{destructive, mono, palette, primary};
 use super::{App, Later, test_connection, trust_host};
 use crate::config::{ConnConfig, Secrets, SshAuth, TlsMode};
-use crate::db::Error;
+use crate::db::{Error, dump};
 use crate::export::{self, Format};
 use crate::sql::{Dialect, qualified, quote_ident};
 use crate::ssh::HostKeyPrompt;
 use eframe::egui::{self, Id, Key, RichText, TextEdit, Ui};
+use std::{path::{Path, PathBuf}, sync::{Arc, atomic::Ordering::Relaxed}, time::Duration};
 
 #[derive(Default)]
 pub(crate) enum Test {
@@ -55,6 +56,18 @@ pub(crate) struct Export {
     error: Option<String>,
 }
 
+/// A whole database to or from a file.
+pub(crate) struct Dump {
+    conn: String,
+    db: String,
+    dialect: Dialect,
+    import: bool,
+    options: dump::Options,
+    path: String,
+    running: Option<Arc<dump::Progress>>,
+    error: Option<String>,
+}
+
 pub(crate) enum Dialog {
     Connection(Box<Edit>),
     Password { conn: String, secrets: Secrets, why: Option<String>, then: Option<Later>, focus: bool },
@@ -63,6 +76,7 @@ pub(crate) enum Dialog {
     RunSql { title: String, conn: String, db: String, sql: String, danger: bool, close_db: Option<String>, running: bool, error: Option<String>, focus: bool },
     NewTable(NewTable),
     Export(Export),
+    Dump(Dump),
     /// `target` (tab, row, column) makes the value editable.
     Value { title: String, text: String, target: Option<(u64, usize, usize)> },
     History { filter: String },
@@ -74,10 +88,51 @@ impl Dialog {
         Dialog::Connection(Box::new(Edit { port: c.port.to_string(), ssh_port: c.ssh.port.to_string(), c, s, new, test: Test::None, run: 0 }))
     }
     pub fn export(conn: String, db: String, sql: String, table: String, name: &str) -> Self {
-        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-        let path = dir.join(format!("{safe}.csv")).display().to_string();
+        let path = default_path(name, "csv");
         Dialog::Export(Export { conn, db, sql, table, format: Format::Csv, path, running: false, error: None })
+    }
+    pub fn dump(conn: String, db: String, dialect: Dialect, import: bool) -> Self {
+        let options = dump::Options { kind: dump::Kind::Sql, parts: dump::Parts::All, owners: false };
+        let path = if import { String::new() } else { default_path(&format!("{db}-{}", today()), "sql") };
+        Dialog::Dump(Dump { conn, db, dialect, import, options, path, running: None, error: None })
+    }
+}
+
+fn default_path(name: &str, ext: &str) -> String {
+    let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+    dir.join(format!("{safe}.{ext}")).display().to_string()
+}
+
+/// The local date as 2026-12-28.
+fn today() -> String {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut t: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut t);
+        format!("{:04}-{:02}-{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday)
+    }
+}
+
+/// What was typed as a path, with `~` spelled out.
+fn full_path(typed: &str) -> PathBuf {
+    match (typed.trim().strip_prefix("~/"), dirs::home_dir()) {
+        (Some(r), Some(h)) => h.join(r),
+        _ => typed.trim().into(),
+    }
+}
+
+fn with_ext(path: &mut String, from: &str, to: &str) {
+    if let Some(s) = path.strip_suffix(&format!(".{from}")) {
+        *path = format!("{s}.{to}");
+    }
+}
+
+pub(crate) fn bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} bytes"),
+        1024..1_048_576 => format!("{} KB", n >> 10),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
     }
 }
 
@@ -207,6 +262,7 @@ impl App {
                 }
                 Dialog::NewTable(t) => new_table(ui, t, &mut next),
                 Dialog::Export(e) => self.export(ui, e, &mut next),
+                Dialog::Dump(e) => self.dump(ui, e, &mut next),
                 Dialog::Value { title, text, target } => {
                     ui.set_width(680.0);
                     ui.horizontal(|ui| {
@@ -536,6 +592,177 @@ impl App {
         });
     }
 
+    /// A path that can be typed or picked with the desktop's file window.
+    fn path_field(&self, ui: &mut Ui, path: &mut String, enabled: bool, save: bool, ext: &[&str]) {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Browse…").clicked() {
+                        self.browse(&full_path(path), save, ext);
+                    }
+                    ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
+                });
+            });
+        });
+    }
+
+    pub(crate) fn browse(&self, now: &Path, save: bool, ext: &[&str]) {
+        let mut d = rfd::AsyncFileDialog::new().set_title(if save { "Export to" } else { "Import from" });
+        if let Some(dir) = now.parent().filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(dirs::download_dir) {
+            d = d.set_directory(dir);
+        }
+        if save {
+            d = d.set_file_name(now.file_name().unwrap_or_default().to_string_lossy());
+        } else {
+            d = d.add_filter("Database dumps", ext).add_filter("All files", &["*"]);
+        }
+        self.spawn(async move {
+            let picked = if save { d.save_file().await } else { d.pick_file().await };
+            Box::new(move |a: &mut App| {
+                let Some(f) = picked else { return };
+                let path = f.path().display().to_string();
+                match &mut a.dialog {
+                    Some(Dialog::Export(e)) if !e.running => e.path = path,
+                    Some(Dialog::Dump(e)) if e.running.is_none() => {
+                        // The name decides: x.dump means that format.
+                        for k in [dump::Kind::Sql, dump::Kind::Dump] {
+                            if f.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(k.ext())) {
+                                e.options.kind = k;
+                            }
+                        }
+                        e.path = path;
+                        e.error = None;
+                    }
+                    _ => {}
+                }
+            }) as Later
+        });
+    }
+
+    fn dump(&mut self, ui: &mut Ui, e: &mut Dump, next: &mut Next) {
+        let p = palette(ui);
+        let pg = e.dialect == Dialect::Postgres;
+        let idle = e.running.is_none();
+        ui.set_width(560.0);
+        ui.heading(format!("{} {}", if e.import { "Import into" } else { "Export" }, e.db));
+        ui.add_space(4.0);
+        if !e.import {
+            ui.add_enabled_ui(idle, |ui| {
+                egui::Grid::new("dump").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                    field(ui, "Format", |ui| {
+                        ui.horizontal(|ui| {
+                            for (k, t) in [(dump::Kind::Sql, "SQL script (.sql)"), (dump::Kind::Dump, "Dump (.dump)")] {
+                                if ui.selectable_label(e.options.kind == k, t).clicked() && e.options.kind != k {
+                                    with_ext(&mut e.path, e.options.kind.ext(), k.ext());
+                                    e.options.kind = k;
+                                }
+                            }
+                        });
+                    });
+                    field(ui, "Include", |ui| {
+                        ui.horizontal(|ui| {
+                            for (k, t) in [(dump::Parts::All, "Everything"), (dump::Parts::Structure, "Structure only"), (dump::Parts::Data, "Data only")] {
+                                ui.selectable_value(&mut e.options.parts, k, t);
+                            }
+                        });
+                    });
+                    if pg {
+                        field(ui, "", |ui| {
+                            ui.checkbox(&mut e.options.owners, "Owners and permissions")
+                                .on_hover_text("Needs the same users on the server you import into");
+                        });
+                    }
+                });
+            });
+            let note = match (e.options.kind, pg) {
+                (dump::Kind::Sql, _) => "Readable SQL. Works with every tool.",
+                (dump::Kind::Dump, true) => "Compressed PostgreSQL archive, for pg_restore or Import here.",
+                (dump::Kind::Dump, false) => "MySQL dumps are SQL text, so this holds the same as .sql.",
+            };
+            ui.label(RichText::new(note).color(p.dim));
+        }
+        ui.add_space(4.0);
+        ui.label(if e.import { "File (.sql or .dump)" } else { "Save as" });
+        self.path_field(ui, &mut e.path, idle, !e.import, if e.import { &["sql", "dump", "backup", "tar"] } else { &["sql", "dump"] });
+        let path = full_path(&e.path);
+        let exists = path.is_file();
+        if idle && e.import {
+            let note = if pg {
+                "Best into an empty database. If the import fails it is undone, unless the file has its own COMMIT."
+            } else {
+                "Tables with the same names are usually replaced. If it fails, what ran before the error stays."
+            };
+            ui.colored_label(p.amber, note);
+            ui.label(RichText::new("Only import files you trust: they can run any SQL.").color(p.dim));
+        } else if idle && exists {
+            ui.colored_label(p.amber, "This file exists and will be replaced");
+        }
+        if let Some(m) = &e.error {
+            ui.colored_label(p.red, m);
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let Some(job) = &e.running else {
+                let ok = path.is_absolute() && if e.import { exists } else { path.file_name().is_some() && !path.is_dir() };
+                let label = if e.import { "Import" } else if exists { "Replace file" } else { "Export" };
+                if primary(ui, ok, label).clicked() {
+                    self.start_dump(e, path);
+                }
+                if ui.button("Cancel").clicked() {
+                    *next = Next::Close;
+                }
+                return;
+            };
+            if ui.button("Stop").clicked() {
+                job.stop();
+            }
+            if ui.button("Continue in background").clicked() {
+                *next = Next::Close;
+            }
+            ui.spinner();
+            let (done, total) = (job.done.load(Relaxed), job.total.load(Relaxed));
+            ui.label(match (e.import, total) {
+                (true, 1..) if done >= total => "Finishing…".to_string(),
+                (true, 1..) => format!("{} of {}", bytes(done), bytes(total)),
+                _ => bytes(done),
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        });
+    }
+
+    fn start_dump(&mut self, e: &mut Dump, path: PathBuf) {
+        let Some(s) = self.session(&e.conn, &e.db, false) else { return };
+        let job = Arc::new(dump::Progress::default());
+        e.running = Some(job.clone());
+        e.error = None;
+        let (import, options, conn, db) = (e.import, e.options, e.conn.clone(), e.db.clone());
+        self.jobs.push((format!("{} {db}", if import { "Import into" } else { "Export of" }), job.clone()));
+        self.spawn(async move {
+            let r = if import { s.restore(&path, &job).await.map(|()| 0) } else { s.dump(&path, options, &job).await };
+            Box::new(move |a: &mut App| {
+                a.jobs.retain(|(_, j)| !Arc::ptr_eq(j, &job));
+                if import {
+                    // Even a failed import may have changed something in MySQL.
+                    a.refresh_db(&conn, &db);
+                }
+                let mine = matches!(&a.dialog, Some(Dialog::Dump(e)) if e.running.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)));
+                match (r, &mut a.dialog) {
+                    (Ok(n), _) => {
+                        if mine {
+                            a.dialog = None;
+                        }
+                        a.toast(if import { format!("Imported {} into {db}", path.display()) } else { format!("Exported {db} to {} ({})", path.display(), bytes(n)) });
+                    }
+                    (Err(x), Some(Dialog::Dump(e))) if mine => {
+                        e.running = None;
+                        e.error = Some(if matches!(x, Error::Cancelled) { "Stopped".into() } else { x.to_string() });
+                    }
+                    (Err(x), _) => a.toast_err(format!("{} {db}: {x}", if import { "Import into" } else { "Export of" })),
+                }
+            }) as Later
+        });
+    }
+
     fn export(&mut self, ui: &mut Ui, e: &mut Export, next: &mut Next) {
         ui.set_width(520.0);
         ui.heading("Export all rows");
@@ -543,18 +770,13 @@ impl App {
         ui.horizontal(|ui| {
             for (f, t) in [(Format::Csv, "CSV"), (Format::Json, "JSON"), (Format::Sql, "SQL inserts")] {
                 if ui.selectable_label(e.format == f, t).clicked() && e.format != f {
-                    if let Some(s) = e.path.strip_suffix(&format!(".{}", e.format.ext())) {
-                        e.path = format!("{s}.{}", f.ext());
-                    }
+                    with_ext(&mut e.path, e.format.ext(), f.ext());
                     e.format = f;
                 }
             }
         });
-        ui.add_enabled(!e.running, TextEdit::singleline(&mut e.path).desired_width(f32::INFINITY));
-        let path = std::path::PathBuf::from(match (e.path.trim().strip_prefix("~/"), dirs::home_dir()) {
-            (Some(r), Some(h)) => h.join(r).display().to_string(),
-            _ => e.path.trim().to_string(),
-        });
+        self.path_field(ui, &mut e.path, !e.running, true, &[e.format.ext()]);
+        let path = full_path(&e.path);
         let exists = path.exists();
         if exists && !e.running {
             ui.colored_label(palette(ui).amber, "This file exists and will be replaced");

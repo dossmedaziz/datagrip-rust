@@ -2,7 +2,7 @@
 
 use crate::sql::Dialect;
 use serde::{Deserialize, Serialize};
-use std::{io, io::Write, path::PathBuf};
+use std::{collections::BTreeSet, io, io::Write, path::PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum TlsMode {
@@ -116,11 +116,13 @@ pub struct State {
     pub row_limit: usize,
     pub zoom: f32,
     pub consoles: Vec<SavedConsole>,
+    /// Connections that turned out to be MariaDB rather than MySQL, by id.
+    pub mariadb: BTreeSet<String>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { dark: true, row_limit: 500, zoom: 1.0, consoles: vec![] }
+        Self { dark: true, row_limit: 500, zoom: 1.0, consoles: vec![], mariadb: BTreeSet::new() }
     }
 }
 

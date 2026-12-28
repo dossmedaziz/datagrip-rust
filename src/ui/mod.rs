@@ -7,7 +7,7 @@ mod theme;
 mod tree;
 
 use crate::config::{self, ConnConfig, HistoryItem, SavedConsole, Secrets, State, keyring_store};
-use crate::db::{Error, Result, Session, Txn, meta};
+use crate::db::{Error, Result, Session, Txn, dump::Progress, meta};
 use crate::sql::Dialect;
 use crate::ssh::{self, Tunnels};
 use dialogs::Dialog;
@@ -15,7 +15,7 @@ use eframe::egui::{self, Key, Modifiers, vec2};
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::Ordering::Relaxed, mpsc},
     time::{Duration, Instant},
 };
 use tabs::{Console, Tab, TabKind, TableTab};
@@ -45,6 +45,8 @@ pub(crate) type TableKey = (String, String, String, String);
 pub struct App {
     pub(crate) ctx: egui::Context,
     logo: egui::TextureHandle,
+    /// PostgreSQL, MySQL and MariaDB, side by side.
+    pub(crate) db_logos: egui::TextureHandle,
     rt: Option<tokio::runtime::Runtime>,
     tx: mpsc::Sender<Later>,
     rx: mpsc::Receiver<Later>,
@@ -70,6 +72,8 @@ pub struct App {
     pub(crate) history: Vec<HistoryItem>,
     dirty_since: Option<Instant>,
     quitting: bool,
+    /// Databases being exported or imported.
+    jobs: Vec<(String, Arc<Progress>)>,
     rss: (Option<Instant>, u64),
 }
 
@@ -135,15 +139,21 @@ impl App {
         });
         ctx.set_theme(if state.dark { egui::Theme::Dark } else { egui::Theme::Light });
         ctx.set_zoom_factor(state.zoom.clamp(0.6, 2.5));
-        let logo = logo_image();
-        let logo = ctx.load_texture(
-            "logo",
-            egui::ColorImage::from_rgba_unmultiplied([logo.width as usize, logo.height as usize], &logo.rgba),
-            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-        );
+        let texture = |name: &str, i: egui::IconData| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba),
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            )
+        };
+        let logo = texture("logo", logo_image());
+        // Rendered from assets/logos/*.svg
+        let db_logos = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/databases.png")).expect("the embedded logos are valid");
+        let db_logos = texture("databases", db_logos);
         let mut app = App {
             ctx: ctx.clone(),
             logo,
+            db_logos,
             rt: Some(rt),
             tx,
             rx,
@@ -166,6 +176,7 @@ impl App {
             state,
             dirty_since: None,
             quitting: false,
+            jobs: vec![],
             rss: (None, 0),
         };
         for c in std::mem::take(&mut app.state.consoles) {
@@ -315,6 +326,7 @@ impl App {
         let id = id.to_string();
         self.spawn(async move {
             let r = meta::databases(&s).await;
+            let maria = if r.is_ok() { meta::is_mariadb(&s).await.ok() } else { None };
             Box::new(move |a: &mut App| match r {
                 Ok(d) => {
                     // Go straight to the tables the user most likely wants.
@@ -325,6 +337,14 @@ impl App {
                     if d.contains(&start) {
                         a.tree.open(&format!("{id}/{start}"));
                         a.load_schemas(&id, &start);
+                    }
+                    let changed = match maria {
+                        Some(true) => a.state.mariadb.insert(id.clone()),
+                        Some(false) => a.state.mariadb.remove(&id),
+                        None => false,
+                    };
+                    if changed {
+                        a.touch();
                     }
                     a.databases.insert(id, Load::Ok(d));
                 }
@@ -447,6 +467,7 @@ impl App {
         self.tabs.retain(|t| t.conn != id);
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
         self.conns.retain(|c| c.id != id);
+        self.state.mariadb.remove(id);
         self.write_conns();
         self.touch();
         let id = id.to_string();
@@ -637,6 +658,18 @@ impl App {
                     }
                 }
             }
+            // A job whose dialog was closed
+            if self.dialog.is_none() {
+                for (what, j) in &self.jobs {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label(format!("{what} ({})", dialogs::bytes(j.done.load(Relaxed))));
+                    if ui.small_button("Stop").clicked() {
+                        j.stop();
+                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.rss.0.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                     self.rss = (Some(Instant::now()), rss_bytes());
@@ -707,7 +740,8 @@ impl eframe::App for App {
         }
 
         if ui.input(|i| i.viewport().close_requested()) && !self.quitting {
-            let open: Vec<String> = self.tabs.iter().filter_map(|t| t.unsaved().map(|w| format!("{}: {w}", t.title))).collect();
+            let mut open: Vec<String> = self.tabs.iter().filter_map(|t| t.unsaved().map(|w| format!("{}: {w}", t.title))).collect();
+            open.extend(self.jobs.iter().map(|(what, _)| format!("{what} is not finished and will be stopped.")));
             if !open.is_empty() {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::Confirm {
@@ -770,6 +804,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.save_state();
+        for (_, j) in &self.jobs {
+            j.stop();
+        }
         {
             let handle = self.rt.as_ref().map(|r| r.handle().clone());
             let _guard = handle.as_ref().map(|h| h.enter());

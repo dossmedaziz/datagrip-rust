@@ -76,6 +76,11 @@ fn list(s: &str) -> Vec<String> {
     s.split('\u{1f}').filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
+/// MariaDB speaks MySQL's protocol; only its version tells them apart.
+pub async fn is_mariadb(s: &Session) -> Result<bool> {
+    Ok(s.dialect() == Dialect::MySql && s.query("select version()").await?.text(0, 0).to_lowercase().contains("mariadb"))
+}
+
 pub async fn databases(s: &Session) -> Result<Vec<String>> {
     let r = s
         .query(match s.dialect() {

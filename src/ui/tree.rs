@@ -6,7 +6,7 @@ use super::{App, Load, TableKey};
 use crate::config::ConnConfig;
 use crate::db::meta::{self, Kind, Object};
 use crate::sql::{Dialect, qualified, quote_ident};
-use eframe::egui::{self, Align2, FontId, Rect, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Ui, pos2, vec2};
 use std::{collections::HashSet, sync::Arc};
 
 const ROW: f32 = 23.0;
@@ -73,7 +73,17 @@ pub(crate) fn drop_sql(d: Dialect, schema: &str, o: &Object) -> String {
     }
 }
 
+/// In the order of the logos in assets/databases.png.
+const KINDS: [&str; 3] = ["PostgreSQL", "MySQL", "MariaDB"];
+
 impl App {
+    fn kind(&self, c: &ConnConfig) -> usize {
+        match c.dialect {
+            Dialect::Postgres => 0,
+            Dialect::MySql => 1 + self.state.mariadb.contains(&c.id) as usize,
+        }
+    }
+
     fn rows(&mut self) -> Vec<Row> {
         let mut out = vec![];
         let filter = self.tree.filter.trim().to_lowercase();
@@ -86,8 +96,8 @@ impl App {
                 path, depth, label: label.to_string(), detail, icon, expandable, conn: c.id.clone(), db: db.to_string(), node,
             };
             let note = |path: &str, depth: usize, text: &str, bad: bool, db: &str| row(format!("{path}/!"), depth, text, String::new(), None, false, db, Node::Note(bad));
-            let kind = if c.dialect == Dialect::Postgres { "PostgreSQL" } else { "MySQL" };
-            out.push(row(c.id.clone(), 0, &c.title(), kind.into(), Some(Icon::Server), true, "", Node::Conn(c.clone())));
+            let kind = KINDS[self.kind(c)];
+            out.push(row(c.id.clone(), 0, &c.title(), kind.into(), None, true, "", Node::Conn(c.clone())));
             if !open(&c.id) {
                 continue;
             }
@@ -244,18 +254,29 @@ impl App {
                     chevron(&painter, pos2(x, y), base != by_default, p.dim);
                 }
                 let col = match &r.node {
-                    Node::Conn(c) => match self.databases.get(&c.id) {
-                        Some(Load::Ok(_)) => p.green,
-                        Some(Load::Err(_)) => p.red,
-                        Some(Load::Loading) => p.amber,
-                        _ => p.dim,
-                    },
                     Node::Db => p.accent,
                     Node::Schema(_) => p.amber,
                     _ if r.icon == Some(Icon::Key) => p.amber,
                     _ => p.dim,
                 };
                 let mut tx = x + 10.0;
+                if let Node::Conn(c) = &r.node {
+                    let k = self.kind(c) as f32 / 3.0;
+                    let at = Rect::from_center_size(pos2(x + 18.0, y), vec2(21.0, 21.0));
+                    painter.image(self.db_logos.id(), at, Rect::from_min_max(pos2(k, 0.0), pos2(k + 1.0 / 3.0, 1.0)), Color32::WHITE);
+                    // Whether it is connected, on the corner of the logo
+                    let dot = match self.databases.get(&c.id) {
+                        Some(Load::Ok(_)) => Some(p.green),
+                        Some(Load::Err(_)) => Some(p.red),
+                        Some(Load::Loading) => Some(p.amber),
+                        _ => None,
+                    };
+                    if let Some(dot) = dot {
+                        let back = if selected { p.select } else if resp.hovered() { p.raised } else { ui.visuals().panel_fill };
+                        painter.circle(at.max - vec2(3.5, 3.5), 3.6, dot, Stroke::new(1.4, back));
+                    }
+                    tx = x + 32.0;
+                }
                 if let Some(i) = r.icon {
                     icon(&painter, pos2(x + 17.0, y), i, col);
                     tx = x + 29.0;
@@ -376,6 +397,15 @@ impl App {
                 item!("Create table…", move |a| a.dialog = Some(Dialog::NewTable(NewTable::new(c1, d1, schema, d))));
                 if d == Dialect::Postgres {
                     item!("Create schema…", run("Create schema".into(), "CREATE SCHEMA new_schema".into(), false, None));
+                }
+                ui.separator();
+                let (c1, d1) = (c.clone(), db.clone());
+                item!("Export database…", move |a| a.dialog = Some(Dialog::dump(c1, d1, d, false)));
+                if self.conn(&c).is_some_and(|c| !c.read_only) {
+                    let (c1, d1) = (c.clone(), db.clone());
+                    item!("Import .sql or .dump…", move |a| {
+                        a.dialog = Some(Dialog::dump(c1, d1, d, true));
+                    });
                 }
                 ui.separator();
                 let q = format!("DROP DATABASE {}", quote_ident(&db, d));

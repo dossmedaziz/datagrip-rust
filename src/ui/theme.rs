@@ -90,7 +90,6 @@ pub fn apply(ctx: &egui::Context) {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
-    Server,
     Database,
     Schema,
     Folder,
@@ -113,12 +112,6 @@ pub fn icon(p: &egui::Painter, center: Pos2, i: Icon, col: Color32) {
         p.line_segment([a, b], s);
     };
     match i {
-        Icon::Server => {
-            for y in [0.5, 6.0] {
-                p.rect_stroke(Rect::from_min_size(at(0.0, y), vec2(12.0, 4.5)), 1.0, s, StrokeKind::Middle);
-                p.circle_filled(at(2.8, y + 2.25), 0.9, col);
-            }
-        }
         Icon::Database => {
             for y in [2.0, 9.0] {
                 p.add(egui::epaint::EllipseShape::stroke(at(6.0, y), vec2(4.6, 1.9), s));

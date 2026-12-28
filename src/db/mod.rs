@@ -1,5 +1,6 @@
 //! Database sessions. A `Session` owns one server connection and runs one job at a time.
 
+pub mod dump;
 pub mod meta;
 pub mod my;
 pub mod pg;
