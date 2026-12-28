@@ -23,7 +23,8 @@ applications menu. `./install.sh --remove` uninstalls it. To run without install
 cargo run --release
 ```
 
-Exporting and importing whole databases uses the official tools, so install the ones you need:
+Exporting and importing whole databases uses the official tools (`pg_dump`, `psql`,
+`mysqldump`, `mysql`). Everything else works without them. To install them:
 
 ```bash
 sudo apt install postgresql-client mysql-client
@@ -40,6 +41,10 @@ key fingerprint; if the key changes later, the connection is refused.
 
 ![The new connection form with the SSH tunnel options open](assets/screenshots/ssh.png)
 
+In the sidebar each connection has the logo of its database: an elephant for PostgreSQL, a
+dolphin for MySQL, a seal for MariaDB. MariaDB is recognised the first time you connect. The
+dot on the logo is green when connected, amber while connecting and red after an error.
+
 ## What it does
 
 - **Explorer**: databases, schemas, tables, views, routines, sequences, columns and indexes.
@@ -52,16 +57,44 @@ key fingerprint; if the key changes later, the connection is refused.
   queries and views are read-only. In an open transaction the change waits for your commit.
 - **Table data**: edit cells, add and delete rows, filter, sort, page, follow foreign keys.
   Changes are collected and saved together: either all of them succeed or none is applied.
-- **Export a database** to a `.sql` script or a `.dump` file: right-click the database and pick
-  *Export database*. *Import .sql or .dump* in the same menu loads one back. Works through SSH
-  too, and can be stopped or left running in the background.
-- **Export** a table or query to CSV, JSON or SQL inserts, straight to disk, at any size.
+- **Export and import databases** as `.sql` or `.dump` files, see [below](#export-and-import).
+- **Export rows** of a table or query to CSV, JSON or SQL inserts, straight to disk, at any size.
 - **Safety**: asks before `DELETE` or `UPDATE` without `WHERE`, `DROP` and `TRUNCATE`;
-  read-only connections; warns before closing with unsaved rows or an open transaction.
+  read-only connections; warns before closing with unsaved rows, an open transaction or an
+  export or import that is still running.
 
 Rows can be edited only in tables with a primary key (or a unique, non-null key).
 
 ![Table data in the light theme, with two edited rows waiting to be saved](assets/screenshots/table.png)
+
+## Export and import
+
+Right-click a database in the sidebar.
+
+**Export database…** saves all of it to a file. **Browse…** picks the folder and the name.
+
+![The export window with the format, what to include and where to save](assets/screenshots/export.png)
+
+| Format | PostgreSQL | MySQL / MariaDB |
+| --- | --- | --- |
+| `.sql` | SQL script | SQL script |
+| `.dump` | Compressed archive, also for `pg_restore` | The same SQL script: there is no other format |
+
+You can include everything, only the structure or only the data. For PostgreSQL, owners and
+permissions are left out unless you tick them, so the file also loads on a server with other
+users.
+
+**Import .sql or .dump…** loads a file into the database. The kind of file is recognised by its
+content, not its name.
+
+- PostgreSQL: import into an empty database. If something fails everything is undone, unless
+  the file has its own `COMMIT`.
+- MySQL / MariaDB: tables with the same names are usually replaced, and what ran before an
+  error stays.
+- Only import files you trust, because they can run any SQL.
+- Read-only connections cannot import.
+
+Both work through SSH, can be stopped, and can go on in the background while you work.
 
 ## Shortcuts
 
@@ -76,6 +109,7 @@ Rows can be edited only in tables with a primary key (or a unique, non-null key)
 | Enter, F2 or typing | Edit a cell |
 | Delete | Mark rows for deletion |
 | Ctrl+S | Save row changes, in a table or a query result |
+| Ctrl+C, Ctrl+V | Copy and paste cells |
 | F5 | Refresh the table |
 | Ctrl+Plus, Ctrl+Minus | Zoom |
 
@@ -83,7 +117,9 @@ Rows can be edited only in tables with a primary key (or a unique, non-null key)
 
 Queries load only as many rows as the limit in the console's top right corner (500 by
 default), even if the result has millions. Exports are streamed and never held in memory.
-The number in the bottom right corner is what the program is using now.
+The number in the bottom right corner is what the program is using now. It leaves out the
+program's own code, about 10 MB, which the table below includes. Neither counts the database
+export and import tools, which run next to Burrow.
 
 Measured with the release build on Ubuntu 26.04:
 
