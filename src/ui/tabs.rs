@@ -556,6 +556,7 @@ impl App {
         let key = |ui: &Ui, m: Modifiers, k: Key| free && ui.input_mut(|i| i.consume_key(m, k));
         let all = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
         let one = key(ui, Modifiers::COMMAND, Key::Enter);
+        let mut tidy = key(ui, Modifiers::COMMAND | Modifiers::ALT, Key::L);
 
         let mut run: Option<(std::ops::Range<usize>, bool)> = None;
         let pick = |c: &Console| {
@@ -578,6 +579,7 @@ impl App {
             if ui.add_enabled(idle, egui::Button::new("Explain")).on_hover_text("Show the execution plan without running the query").clicked() {
                 run = pick(c).map(|r| (r, true));
             }
+            tidy |= ui.button("Format").on_hover_text("Tidy up the selection or the whole console (Ctrl+Alt+L)").clicked();
             if let (Some(t), Some(s)) = (c.running, &c.session) {
                 if ui.button("Cancel").clicked() {
                     self.cancel(s.clone());
@@ -641,6 +643,7 @@ impl App {
                     self.show_results(ui, id, &tab.conn, &tab.db, d, c, &mut act);
                 });
         }
+        let tidied = tidy && editor::format(ui.ctx(), eid, &mut c.text, d, &mut c.editor);
         let changed = editor::show(ui, eid, &mut c.text, d, &mut c.editor, &schemas, |s, n| {
             let k: TableKey = (tab.conn.clone(), db.clone(), s.to_string(), n.to_string());
             match self.tables.get(&k) {
@@ -652,7 +655,7 @@ impl App {
                 }
             }
         });
-        if changed {
+        if changed || tidied {
             self.touch();
         }
         for k in wanted {

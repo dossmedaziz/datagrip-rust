@@ -39,8 +39,8 @@ key fingerprint; if the key changes later, the connection is refused.
 - **Explorer**: databases, schemas, tables, views, routines, sequences, columns and indexes.
   Right-click to create, rename, truncate or drop. You always see the SQL before it runs.
 - **SQL consoles**: highlighting, suggestions for tables and columns, run the current
-  statement, the selection or everything, cancel, explain, transactions with commit and
-  roll back. Consoles are saved and come back when you restart.
+  statement, the selection or everything, format like DataGrip, cancel, explain,
+  transactions with commit and roll back. Consoles are saved and come back when you restart.
 - **Editable results**: double-click a cell in a query result, change it and press **Save**
   (or Ctrl+S). Works for a query on one table that includes its key; joins, unions, grouped
   queries and views are read-only. In an open transaction the change waits for your commit.
@@ -61,6 +61,7 @@ Rows can be edited only in tables with a primary key (or a unique, non-null key)
 | Ctrl+Enter | Run the selection or the statement at the cursor |
 | Ctrl+Shift+Enter | Run the whole console |
 | Ctrl+Space | Suggest names |
+| Ctrl+Alt+L | Format the selection, or the whole console |
 | Ctrl+/ | Comment or uncomment |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | New console, close tab, next tab |
 | Enter, F2 or typing | Edit a cell |

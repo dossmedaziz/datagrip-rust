@@ -263,7 +263,7 @@ pub fn split(sql: &str, dialect: Dialect) -> Vec<Stmt> {
     out
 }
 
-fn creates_routine(sql: &str, toks: &[Token], dialect: Dialect) -> bool {
+pub(crate) fn creates_routine(sql: &str, toks: &[Token], dialect: Dialect) -> bool {
     toks.iter()
         .filter(|t| t.kind != Tok::Comment)
         .take(14)

@@ -479,3 +479,67 @@ async fn edits_results_mysql() {
 async fn edits_results_mariadb() {
     edits_results(scratch(maria(), "t_edit").await).await;
 }
+
+/// Formatted SQL must give exactly what the original gives.
+async fn same_when_formatted(s: Arc<Session>, d: Dialect, queries: &[&str]) {
+    for q in queries {
+        let f = burrow::format::format(q, d, 0..0);
+        assert_ne!(&f, q);
+        let get = |o: Vec<Output>| -> Vec<Vec<Option<String>>> {
+            let r = rows(o.last().unwrap());
+            (0..r.rows()).map(|i| cells(r, i).into_iter().map(|c| c.map(String::from)).collect()).collect()
+        };
+        let (a, b) = (get(ok(&s, q).await), get(ok(&s, &f).await));
+        assert!(!a.is_empty(), "{q}");
+        assert_eq!(a, b, "{f}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn formatting_pg() {
+    let s = scratch(pg(), "t_format").await;
+    ok(&s, &burrow::format::format("create table t(id int primary key,name text not null default 'x',tags int[],j jsonb,constraint c check(id>-1 and name<>''));insert into t(id,name,tags,j) values(1,'a','{1,2,3}','{\"k\":\"v\"}'),(2,'b',array[4,5],null);create view v as select id,name from t where id>0;create index i on t(name,id)", Dialect::Postgres, 0..0)).await;
+    same_when_formatted(
+        s,
+        Dialect::Postgres,
+        &[
+            "select id,name,tags[1:2],tags[1],-id,id-1,id- -1,1e-1,.5,j->>'k',j@>'{\"k\":\"v\"}',id::text||'x' from t order by 1",
+            "with a as (select id,count(*) over(partition by name order by id rows between 1 preceding and current row) n from t),b(x) as (values(1),(2)) select a.*,b.x from a left join b on b.x=a.id and a.n between 0 and 5 where exists(select 1 from v where v.id=a.id) order by a.id limit 5 offset 0",
+            "(select 1 a) union all (select 2) order by a desc",
+            "select case when id=1 then 'one' when id=2 then 'two' else 'a very long text so that this expression gets broken up' end,string_agg(name,',' order by name) filter(where id>0) from t group by id having count(*)>0 order by 1",
+            "select U&'\\0041',E'a\\'b','it''s',$$ x  y $$,x'ff','a'\n'b',date '2020-01-01'-1,interval '1 day'*2 -- end\n",
+            "select a is distinct from 1,extract(year from date '2020-01-01'),substring('abc' from 2 for 1),a in(1,2,3),not a=2 from generate_series(1,3) as g(a) where a!=3 and(a=1 or a=2) order by a fetch first 2 rows only",
+            "insert into t(id,name) values(1,'z') on conflict(id) do update set name=excluded.name||t.name where t.id=1 returning id,name=name",
+        ],
+    )
+    .await;
+}
+
+async fn formatting_mysql_suite(c: ConnConfig) {
+    let s = scratch(c, "t_format").await;
+    ok(&s, &burrow::format::format("create table T(id int primary key auto_increment,name varchar(20) not null default 'x',kind enum('a','b'),key k(name));insert into T(name,kind) values('a','a'),('b','b');create view v as select id,name from T where id>0", Dialect::MySql, 0..0)).await;
+    same_when_formatted(
+        s,
+        Dialect::MySql,
+        &[
+            "select id,name,-id,id--1,1e-1,.5,count(*),max( id ),\"q\",'a' 'b',x'41',_utf8mb4'z' from T group by id order by id",
+            "select t.`id`,(select count(*) from v where v.id<=t.id) n from T t left join v using(id) where t.id<=>1 or t.name like '%b' && t.id in(1,2,3) order by t.id desc limit 0,5",
+            "select @a:=5,@@global.max_connections>0,case kind when 'a' then left(name,1) else if(id>1,replace(name,'b','c'),null) end from T # x\n",
+            "insert into T(id,name) values(1,'z') on duplicate key update name=concat('a','');select/*! straight_join*/ name from T where name regexp '^a' and id between 1 and 5",
+            "with recursive n as (select 1 i union all select i+1 from n where i<5) select i,i div 2,i%2,i^1,i<<2,!i from n order by i",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn formatting_mysql() {
+    formatting_mysql_suite(my()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn formatting_mariadb() {
+    formatting_mysql_suite(maria()).await;
+}

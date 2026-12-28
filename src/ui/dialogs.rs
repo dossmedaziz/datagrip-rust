@@ -254,6 +254,7 @@ impl App {
                             ("Ctrl+Enter", "Run selection or current statement"),
                             ("Ctrl+Shift+Enter", "Run the whole console"),
                             ("Ctrl+Space", "Suggest names"),
+                            ("Ctrl+Alt+L", "Format the selection or the whole console"),
                             ("Ctrl+/", "Comment or uncomment lines"),
                             ("Ctrl+T, Ctrl+W", "New console, close tab"),
                             ("Ctrl+Tab", "Next tab"),

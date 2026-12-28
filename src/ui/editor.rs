@@ -96,6 +96,30 @@ fn highlight(text: &str, d: Dialect, dark: bool, error: Option<&Range<usize>>) -
     job
 }
 
+/// Tidy up the statements in the selection, or all of them. Ctrl+Z takes it back in one step.
+pub fn format(ctx: &egui::Context, id: Id, text: &mut String, d: Dialect, st: &mut EditorState) -> bool {
+    let new = crate::format::format(text, d, st.selection.clone());
+    st.popup = None;
+    if new == *text {
+        st.goto = Some(st.selection.clone());
+        return false;
+    }
+    let at = |p| crate::format::moved(text, &new, p);
+    let to = if st.selection.is_empty() { at(st.cursor)..at(st.cursor) } else { at(st.selection.start)..at(st.selection.end) };
+    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+    let mut undo = state.undoer();
+    undo.add_undo(&(state.cursor.char_range().unwrap_or_default(), text.clone()));
+    // What is typed next is a step of its own.
+    let after = CCursorRange::two(CCursor::new(to_char(&new, to.start)), CCursor::new(to_char(&new, to.end)));
+    undo.add_undo(&(after, new.clone()));
+    state.set_undoer(undo);
+    state.store(ctx, id);
+    *text = new;
+    st.error = None;
+    st.goto = Some(to);
+    true
+}
+
 /// Comment or uncomment every line touched by `sel`.
 pub fn toggle_comment(text: &mut String, sel: Range<usize>) -> Range<usize> {
     let start = text[..sel.start].rfind('\n').map_or(0, |i| i + 1);
