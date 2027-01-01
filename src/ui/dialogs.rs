@@ -23,6 +23,8 @@ pub(crate) struct Edit {
     new: bool,
     port: String,
     ssh_port: String,
+    /// SQLite: make the file when it does not exist.
+    create: bool,
     test: Test,
     run: u64,
 }
@@ -60,6 +62,7 @@ pub(crate) struct Export {
 pub(crate) struct Dump {
     conn: String,
     db: String,
+    name: String,
     dialect: Dialect,
     import: bool,
     options: dump::Options,
@@ -85,21 +88,38 @@ pub(crate) enum Dialog {
 
 impl Dialog {
     pub fn edit(c: ConnConfig, s: Secrets, new: bool) -> Self {
-        Dialog::Connection(Box::new(Edit { port: c.port.to_string(), ssh_port: c.ssh.port.to_string(), c, s, new, test: Test::None, run: 0 }))
+        Dialog::Connection(Box::new(Edit { port: c.port.to_string(), ssh_port: c.ssh.port.to_string(), c, s, new, create: false, test: Test::None, run: 0 }))
     }
     pub fn export(conn: String, db: String, sql: String, table: String, name: &str) -> Self {
         let path = default_path(name, "csv");
         Dialog::Export(Export { conn, db, sql, table, format: Format::Csv, path, running: false, error: None })
     }
-    pub fn dump(conn: String, db: String, dialect: Dialect, import: bool) -> Self {
+    /// `name` is what the user calls the database.
+    pub fn dump(conn: String, db: String, name: String, dialect: Dialect, import: bool) -> Self {
         let options = dump::Options { kind: dump::Kind::Sql, parts: dump::Parts::All, owners: false };
-        let path = if import { String::new() } else { default_path(&format!("{db}-{}", today()), "sql") };
-        Dialog::Dump(Dump { conn, db, dialect, import, options, path, running: None, error: None })
+        let path = if import { String::new() } else { default_path(&format!("{}-{}", file_stem(&name), today()), "sql") };
+        Dialog::Dump(Dump { conn, db, name, dialect, import, options, path, running: None, error: None })
     }
 }
 
+/// What the desktop's file window is for.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Pick {
+    Save,
+    /// Endings of SQL scripts and dumps
+    Import,
+    Open,
+}
+
+const SQLITE_FILES: &[&str] = &["sqlite", "sqlite3", "db", "db3", "s3db", "sl3"];
+
+/// `shop` for `shop.db`.
+fn file_stem(name: &str) -> &str {
+    name.rsplit_once('.').filter(|(stem, ext)| !stem.is_empty() && SQLITE_FILES.contains(ext)).map_or(name, |(stem, _)| stem)
+}
+
 fn default_path(name: &str, ext: &str) -> String {
-    let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+    let dir = crate::config::downloads().or_else(crate::config::home).unwrap_or_default();
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
     dir.join(format!("{safe}.{ext}")).display().to_string()
 }
@@ -116,7 +136,7 @@ fn today() -> String {
 
 /// What was typed as a path, with `~` spelled out.
 fn full_path(typed: &str) -> PathBuf {
-    match (typed.trim().strip_prefix("~/"), dirs::home_dir()) {
+    match (typed.trim().strip_prefix("~/"), crate::config::home()) {
         (Some(r), Some(h)) => h.join(r),
         _ => typed.trim().into(),
     }
@@ -141,9 +161,12 @@ impl NewTable {
         let id = match dialect {
             Dialect::Postgres => "bigint GENERATED ALWAYS AS IDENTITY",
             Dialect::MySql => "bigint AUTO_INCREMENT",
+            // Exactly this word numbers the rows by itself.
+            Dialect::Sqlite => "INTEGER",
         };
+        let text = if dialect == Dialect::Sqlite { "TEXT" } else { "varchar(255)" };
         let col = |name: &str, ty: &str, pk| NewColumn { name: name.into(), ty: ty.into(), not_null: pk, pk, default: String::new() };
-        Self { conn, db, schema, dialect, name: "new_table".into(), columns: vec![col("id", id, true), col("name", "varchar(255)", false)], focus: true }
+        Self { conn, db, schema, dialect, name: "new_table".into(), columns: vec![col("id", id, true), col("name", text, false)], focus: true }
     }
 
     pub fn sql(&self) -> String {
@@ -358,9 +381,13 @@ impl App {
         egui::Grid::new("conn").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
             field(ui, "Database", |ui| {
                 ui.horizontal(|ui| {
-                    for (d, t, port, user) in [(Dialect::Postgres, "PostgreSQL", 5432, "postgres"), (Dialect::MySql, "MySQL / MariaDB", 3306, "root")] {
+                    for (d, t, port, user) in [(Dialect::Postgres, "PostgreSQL", 5432, "postgres"), (Dialect::MySql, "MySQL / MariaDB", 3306, "root"), (Dialect::Sqlite, "SQLite", 0, "")] {
                         if ui.selectable_label(c.dialect == d, t).clicked() && c.dialect != d {
                             c.dialect = d;
+                            e.test = Test::None;
+                            if d == Dialect::Sqlite {
+                                continue; // keep the rest for when the user changes their mind
+                            }
                             e.port = port.to_string();
                             if ["postgres", "root", ""].contains(&c.user.as_str()) {
                                 c.user = user.into();
@@ -370,6 +397,32 @@ impl App {
                 });
             });
             field(ui, "Name", |ui| drop(ui.add(TextEdit::singleline(&mut c.name).hint_text("Optional").desired_width(w))));
+            if c.dialect == Dialect::Sqlite {
+                field(ui, "File", |ui| {
+                    ui.scope(|ui| {
+                        ui.set_max_width(w + 8.0);
+                        self.path_field(ui, &mut c.file, true, Pick::Open, SQLITE_FILES);
+                    });
+                });
+                // A mistyped path must not end in an empty database, so a new one is asked for.
+                let path = full_path(&c.file);
+                let missing = path.is_absolute() && !path.exists();
+                if missing && path.parent().is_some_and(Path::is_dir) && !c.file.ends_with('/') {
+                    field(ui, "", |ui| {
+                        ui.vertical(|ui| {
+                            ui.colored_label(p.amber, "There is no such file");
+                            ui.checkbox(&mut e.create, "Create it as a new, empty database");
+                        });
+                    });
+                } else {
+                    e.create = false;
+                    if missing {
+                        field(ui, "", |ui| drop(ui.colored_label(p.amber, "There is no such folder")));
+                    }
+                }
+            field(ui, "", |ui| drop(ui.checkbox(&mut c.read_only, "Read-only: refuse changes")));
+                return;
+            }
             field(ui, "Host", |ui| {
                 ui.horizontal(|ui| {
                     text(ui, &mut c.host, w - 90.0).on_hover_text("With SSH, this is the address as seen from the SSH server. A path such as /var/run/postgresql uses a local socket.");
@@ -432,24 +485,41 @@ impl App {
         });
         ui.add_space(6.0);
         match &e.test {
-            Test::Ok(v) => drop(ui.colored_label(p.green, format!("Connected. {}", v.split(" on ").next().unwrap_or(v)))),
+            Test::Ok(v) => {
+                let (v, warning) = v.split_once('\n').unwrap_or((v, ""));
+                ui.colored_label(p.green, format!("Connected. {}", v.split(" on ").next().unwrap_or(v)));
+                if !warning.is_empty() {
+                    ui.colored_label(p.amber, warning);
+                }
+            }
             Test::Err(m) => drop(ui.colored_label(p.red, m.as_str())),
             _ => {}
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let ports = e.port.trim().parse::<u16>().ok().zip(e.ssh_port.trim().parse::<u16>().ok());
-            let ready = ports.is_some() && !e.c.host.trim().is_empty() && !e.c.user.trim().is_empty();
+            let lite = e.c.dialect == Dialect::Sqlite;
+            let ready = if lite { full_path(&e.c.file).is_absolute() } else { ports.is_some() && !e.c.host.trim().is_empty() && !e.c.user.trim().is_empty() };
             let complete = |e: &Edit| {
                 let mut c = e.c.clone();
+                if lite {
+                    // Nothing of a server may be left behind, least of all its tunnel.
+                    let d = ConnConfig { id: c.id, name: c.name, dialect: c.dialect, read_only: c.read_only, ..Default::default() };
+                    return ConnConfig { file: full_path(&c.file).display().to_string(), user: String::new(), host: String::new(), ..d };
+                }
+                c.file.clear();
                 (c.port, c.ssh.port) = ports.unwrap_or_default();
                 c
             };
             if primary(ui, ready, "Save and connect").clicked() {
-                let (c, s) = (complete(e), e.s.clone());
-                *next = Next::Then(Box::new(move |a| a.save_conn(c, s)));
+                let (c, s) = (complete(e), if lite { Secrets::default() } else { e.s.clone() });
+                let made = if e.create { std::fs::File::create_new(&c.file).map(drop) } else { Ok(()) };
+                match made {
+                    Ok(()) => *next = Next::Then(Box::new(move |a| a.save_conn(c, s))),
+                    Err(x) => e.test = Test::Err(format!("Cannot create {}: {x}", c.file)),
+                }
             }
-            if ui.add_enabled(ready && !matches!(e.test, Test::Running), egui::Button::new("Test")).clicked() {
+            if ui.add_enabled(ready && !e.create && !matches!(e.test, Test::Running), egui::Button::new("Test")).clicked() {
                 e.run += 1;
                 e.test = Test::Running;
                 self.start_test(complete(e), e.s.clone(), e.run);
@@ -460,7 +530,7 @@ impl App {
             if matches!(e.test, Test::Running) {
                 ui.spinner();
             }
-            if ports.is_none() {
+            if ports.is_none() && !lite {
                 ui.colored_label(p.red, "Ports must be numbers");
             }
         });
@@ -593,12 +663,12 @@ impl App {
     }
 
     /// A path that can be typed or picked with the desktop's file window.
-    fn path_field(&self, ui: &mut Ui, path: &mut String, enabled: bool, save: bool, ext: &[&str]) {
+    fn path_field(&self, ui: &mut Ui, path: &mut String, enabled: bool, pick: Pick, ext: &[&str]) {
         ui.add_enabled_ui(enabled, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Browse…").clicked() {
-                        self.browse(&full_path(path), save, ext);
+                        self.browse(&full_path(path), pick, ext);
                     }
                     ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
                 });
@@ -606,15 +676,21 @@ impl App {
         });
     }
 
-    pub(crate) fn browse(&self, now: &Path, save: bool, ext: &[&str]) {
-        let mut d = rfd::AsyncFileDialog::new().set_title(if save { "Export to" } else { "Import from" });
-        if let Some(dir) = now.parent().filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(dirs::download_dir) {
+    pub(crate) fn browse(&self, now: &Path, pick: Pick, ext: &[&str]) {
+        let save = pick == Pick::Save;
+        let (title, what, usual) = match pick {
+            Pick::Save => ("Export to", "", crate::config::downloads as fn() -> _),
+            Pick::Import => ("Import from", "Database dumps", crate::config::downloads as _),
+            Pick::Open => ("Open a SQLite database", "SQLite databases", crate::config::home as _),
+        };
+        let mut d = rfd::AsyncFileDialog::new().set_title(title);
+        if let Some(dir) = now.parent().filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(usual) {
             d = d.set_directory(dir);
         }
         if save {
             d = d.set_file_name(now.file_name().unwrap_or_default().to_string_lossy());
         } else {
-            d = d.add_filter("Database dumps", ext).add_filter("All files", &["*"]);
+            d = d.add_filter(what, ext).add_filter("All files", &["*"]);
         }
         self.spawn(async move {
             let picked = if save { d.save_file().await } else { d.pick_file().await };
@@ -622,6 +698,10 @@ impl App {
                 let Some(f) = picked else { return };
                 let path = f.path().display().to_string();
                 match &mut a.dialog {
+                    Some(Dialog::Connection(e)) if pick == Pick::Open => {
+                        e.c.file = path;
+                        e.test = Test::None;
+                    }
                     Some(Dialog::Export(e)) if !e.running => e.path = path,
                     Some(Dialog::Dump(e)) if e.running.is_none() => {
                         // The name decides: x.dump means that format.
@@ -641,24 +721,26 @@ impl App {
 
     fn dump(&mut self, ui: &mut Ui, e: &mut Dump, next: &mut Next) {
         let p = palette(ui);
-        let pg = e.dialect == Dialect::Postgres;
+        let (pg, lite) = (e.dialect == Dialect::Postgres, e.dialect == Dialect::Sqlite);
         let idle = e.running.is_none();
         ui.set_width(560.0);
-        ui.heading(format!("{} {}", if e.import { "Import into" } else { "Export" }, e.db));
+        ui.heading(format!("{} {}", if e.import { "Import into" } else { "Export" }, e.name));
         ui.add_space(4.0);
         if !e.import {
             ui.add_enabled_ui(idle, |ui| {
                 egui::Grid::new("dump").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                    field(ui, "Format", |ui| {
-                        ui.horizontal(|ui| {
-                            for (k, t) in [(dump::Kind::Sql, "SQL script (.sql)"), (dump::Kind::Dump, "Dump (.dump)")] {
-                                if ui.selectable_label(e.options.kind == k, t).clicked() && e.options.kind != k {
-                                    with_ext(&mut e.path, e.options.kind.ext(), k.ext());
-                                    e.options.kind = k;
+                    if !lite {
+                        field(ui, "Format", |ui| {
+                            ui.horizontal(|ui| {
+                                for (k, t) in [(dump::Kind::Sql, "SQL script (.sql)"), (dump::Kind::Dump, "Dump (.dump)")] {
+                                    if ui.selectable_label(e.options.kind == k, t).clicked() && e.options.kind != k {
+                                        with_ext(&mut e.path, e.options.kind.ext(), k.ext());
+                                        e.options.kind = k;
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
+                    }
                     field(ui, "Include", |ui| {
                         ui.horizontal(|ui| {
                             for (k, t) in [(dump::Parts::All, "Everything"), (dump::Parts::Structure, "Structure only"), (dump::Parts::Data, "Data only")] {
@@ -675,6 +757,7 @@ impl App {
                 });
             });
             let note = match (e.options.kind, pg) {
+                _ if lite => "A SQL script, which the sqlite3 program can read too.",
                 (dump::Kind::Sql, _) => "Readable SQL. Works with every tool.",
                 (dump::Kind::Dump, true) => "Compressed PostgreSQL archive, for pg_restore or Import here.",
                 (dump::Kind::Dump, false) => "MySQL dumps are SQL text, so this holds the same as .sql.",
@@ -682,12 +765,15 @@ impl App {
             ui.label(RichText::new(note).color(p.dim));
         }
         ui.add_space(4.0);
-        ui.label(if e.import { "File (.sql or .dump)" } else { "Save as" });
-        self.path_field(ui, &mut e.path, idle, !e.import, if e.import { &["sql", "dump", "backup", "tar"] } else { &["sql", "dump"] });
+        ui.label(if e.import && lite { "File (.sql)" } else if e.import { "File (.sql or .dump)" } else { "Save as" });
+        let ext: &[&str] = if lite { &["sql"] } else if e.import { &["sql", "dump", "backup", "tar"] } else { &["sql", "dump"] };
+        self.path_field(ui, &mut e.path, idle, if e.import { Pick::Import } else { Pick::Save }, ext);
         let path = full_path(&e.path);
         let exists = path.is_file();
         if idle && e.import {
-            let note = if pg {
+            let note = if lite {
+                "Tables that already exist are not replaced. If the import fails, nothing is changed."
+            } else if pg {
                 "Best into an empty database. If the import fails it is undone, unless the file has its own COMMIT."
             } else {
                 "Tables with the same names are usually replaced. If it fails, what ran before the error stays."
@@ -735,8 +821,8 @@ impl App {
         let job = Arc::new(dump::Progress::default());
         e.running = Some(job.clone());
         e.error = None;
-        let (import, options, conn, db) = (e.import, e.options, e.conn.clone(), e.db.clone());
-        self.jobs.push((format!("{} {db}", if import { "Import into" } else { "Export of" }), job.clone()));
+        let (import, options, conn, db, name) = (e.import, e.options, e.conn.clone(), e.db.clone(), e.name.clone());
+        self.jobs.push((format!("{} {name}", if import { "Import into" } else { "Export of" }), job.clone()));
         self.spawn(async move {
             let r = if import { s.restore(&path, &job).await.map(|()| 0) } else { s.dump(&path, options, &job).await };
             Box::new(move |a: &mut App| {
@@ -751,13 +837,13 @@ impl App {
                         if mine {
                             a.dialog = None;
                         }
-                        a.toast(if import { format!("Imported {} into {db}", path.display()) } else { format!("Exported {db} to {} ({})", path.display(), bytes(n)) });
+                        a.toast(if import { format!("Imported {} into {name}", path.display()) } else { format!("Exported {name} to {} ({})", path.display(), bytes(n)) });
                     }
                     (Err(x), Some(Dialog::Dump(e))) if mine => {
                         e.running = None;
                         e.error = Some(if matches!(x, Error::Cancelled) { "Stopped".into() } else { x.to_string() });
                     }
-                    (Err(x), _) => a.toast_err(format!("{} {db}: {x}", if import { "Import into" } else { "Export of" })),
+                    (Err(x), _) => a.toast_err(format!("{} {name}: {x}", if import { "Import into" } else { "Export of" })),
                 }
             }) as Later
         });
@@ -775,7 +861,7 @@ impl App {
                 }
             }
         });
-        self.path_field(ui, &mut e.path, !e.running, true, &[e.format.ext()]);
+        self.path_field(ui, &mut e.path, !e.running, Pick::Save, &[e.format.ext()]);
         let path = full_path(&e.path);
         let exists = path.exists();
         if exists && !e.running {
@@ -913,6 +999,7 @@ fn new_table(ui: &mut Ui, t: &mut NewTable, next: &mut Next) {
                 let types: &[&str] = match t.dialect {
                     Dialect::Postgres => &["integer", "bigint", "bigint GENERATED ALWAYS AS IDENTITY", "text", "varchar(255)", "boolean", "numeric(12,2)", "double precision", "date", "timestamptz", "uuid", "jsonb", "bytea"],
                     Dialect::MySql => &["int", "bigint", "bigint AUTO_INCREMENT", "varchar(255)", "text", "boolean", "decimal(12,2)", "double", "date", "datetime", "timestamp", "json", "blob"],
+                    Dialect::Sqlite => &["INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB"],
                 };
                 ui.menu_button("Types", |ui| {
                     for x in types {
@@ -961,6 +1048,15 @@ fn new_table(ui: &mut Ui, t: &mut NewTable, next: &mut Next) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The statement must do in SQLite what the form promises: number new rows by itself.
+    #[test]
+    fn create_table_sqlite() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(&NewTable::new("c".into(), "main".into(), "main".into(), Dialect::Sqlite).sql()).unwrap();
+        db.execute_batch("insert into new_table(name) values ('a'), ('b')").unwrap();
+        assert_eq!(db.query_row("select max(id) from new_table", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
 
     #[test]
     fn create_table_sql() {

@@ -1,6 +1,6 @@
 //! Writing rows as CSV, JSON or INSERT statements.
 
-use crate::db::{Column, Error, Result, RowSink, Session};
+use crate::db::{Column, Error, Result, RowSink, Session, Stored, lite};
 use crate::sql::{self, Dialect};
 use std::{
     io::{self, BufWriter, Write},
@@ -35,9 +35,10 @@ pub struct Writer<W: Write> {
 }
 
 /// SQL literal for a displayed value.
-pub fn literal(v: Option<&str>, c: &Column, d: Dialect) -> String {
+pub fn literal(v: Option<&str>, c: &Column, stored: Stored, d: Dialect) -> String {
     match v {
         None => "NULL".into(),
+        Some(v) if d == Dialect::Sqlite => lite::literal(v, stored),
         Some(v) if d == Dialect::MySql && c.binary && v.starts_with("0x") => {
             if v.len() == 2 { "''".into() } else { v.into() }
         }
@@ -81,7 +82,8 @@ impl<W: Write> RowSink for Writer<W> {
         Ok(())
     }
 
-    fn row(&mut self, cells: &[Option<&str>]) -> io::Result<()> {
+    fn row(&mut self, cells: &[Option<&str>], stored: &[Stored]) -> io::Result<()> {
+        let stored = |i: usize| stored.get(i).copied().unwrap_or_default();
         match self.format {
             // NULL is an empty field, an empty string is "".
             Format::Csv => {
@@ -99,7 +101,7 @@ impl<W: Write> RowSink for Writer<W> {
                     match v {
                         None => self.out.write_all(b"null")?,
                         // Only text that is already a valid JSON number is written bare.
-                        Some(v) if c.numeric && serde_json::from_str::<serde_json::Number>(v).is_ok() => {
+                        Some(v) if (match stored(i) { Stored::Any => c.numeric, k => matches!(k, Stored::Integer | Stored::Real) }) && serde_json::from_str::<serde_json::Number>(v).is_ok() => {
                             self.out.write_all(v.as_bytes())?
                         }
                         Some("t") if c.type_name == "bool" => self.out.write_all(b"true")?,
@@ -111,7 +113,7 @@ impl<W: Write> RowSink for Writer<W> {
             }
             Format::Sql => {
                 let names: Vec<_> = self.cols.iter().map(|c| sql::quote_ident(&c.name, self.dialect)).collect();
-                let vals: Vec<_> = self.cols.iter().zip(cells).map(|(c, v)| literal(*v, c, self.dialect)).collect();
+                let vals: Vec<_> = self.cols.iter().zip(cells).enumerate().map(|(i, (c, v))| literal(*v, c, stored(i), self.dialect)).collect();
                 writeln!(self.out, "INSERT INTO {} ({}) VALUES ({});", self.table, names.join(", "), vals.join(", "))?;
             }
         }
@@ -123,6 +125,7 @@ impl<W: Write> RowSink for Writer<W> {
 /// Export a query to `path`. The file appears only once it is complete.
 pub async fn to_file(s: &Session, query: &str, path: &Path, format: Format, table: String) -> Result<u64> {
     let io = |e: io::Error| Error::msg(format!("Cannot write {}: {e}", path.display()));
+    s.not_itself(path)?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".part");
     let file = std::fs::File::create(&tmp).map_err(io)?;
@@ -145,8 +148,8 @@ mod tests {
         let col = |n: &str, numeric| Column { name: n.into(), numeric, ..Default::default() };
         let mut w = Writer::new(Vec::new(), f, Dialect::Postgres, "\"t\"".into());
         w.columns(&[col("id", true), col("na\"me", false)]).unwrap();
-        w.row(&[Some("1"), Some("a,\"b\"\n")]).unwrap();
-        w.row(&[None, Some("")]).unwrap();
+        w.row(&[Some("1"), Some("a,\"b\"\n")], &[]).unwrap();
+        w.row(&[None, Some("")], &[]).unwrap();
         String::from_utf8(w.finish().unwrap()).unwrap()
     }
 

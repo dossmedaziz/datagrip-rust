@@ -1,9 +1,11 @@
 //! Database sessions. A `Session` owns one server connection and runs one job at a time.
 
 pub mod dump;
+pub mod lite;
 pub mod meta;
 pub mod my;
 pub mod pg;
+mod script;
 
 use crate::config::{ConnConfig, Secrets};
 use crate::sql::{self, Dialect};
@@ -81,6 +83,22 @@ pub struct Column {
 pub enum Origin {
     Pg { table: u32, column: i16 },
     My { schema: String, table: String, column: String },
+    Lite { schema: String, table: String, column: String },
+}
+
+/// How SQLite stores a value. There each value has a type of its own, whatever its column says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Stored {
+    /// From a server where the column tells the type
+    #[default]
+    Any,
+    Null,
+    Integer,
+    Real,
+    Text,
+    Blob,
+    /// Binary data too long to show
+    Cut,
 }
 
 const NULL_BIT: u32 = 1 << 31;
@@ -91,6 +109,8 @@ pub struct ResultSet {
     pub columns: Vec<Column>,
     data: String,
     ends: Vec<u32>,
+    /// SQLite only, otherwise empty.
+    stored: Vec<Stored>,
     /// More rows existed than were kept.
     pub truncated: bool,
 }
@@ -104,6 +124,13 @@ impl ResultSet {
             self.data.push_str(v);
         }
         self.ends.push(self.data.len() as u32 | if v.is_none() { NULL_BIT } else { 0 });
+    }
+    pub fn push_as(&mut self, v: Option<&String>, kind: Stored) {
+        self.push(v.map(String::as_str));
+        self.stored.push(kind);
+    }
+    pub fn stored(&self, row: usize, col: usize) -> Stored {
+        self.stored.get(row * self.columns.len() + col).copied().unwrap_or_default()
     }
     pub fn rows(&self) -> usize {
         self.ends.len().checked_div(self.columns.len()).unwrap_or(0)
@@ -126,9 +153,10 @@ impl ResultSet {
     pub fn shrink(&mut self) {
         self.data.shrink_to_fit();
         self.ends.shrink_to_fit();
+        self.stored.shrink_to_fit();
     }
     pub fn bytes(&self) -> usize {
-        self.data.capacity() + self.ends.capacity() * 4
+        self.data.capacity() + self.ends.capacity() * 4 + self.stored.capacity()
     }
 }
 
@@ -160,12 +188,14 @@ pub enum Txn {
 pub(crate) enum Conn {
     Pg(pg::Pg),
     My(Box<my::My>),
+    Lite(lite::Lite),
 }
 
 #[derive(Clone)]
 pub(crate) enum Canceller {
     Pg(pg::PgCancel),
     My(my::MyCancel),
+    Lite(Arc<rusqlite::InterruptHandle>),
 }
 
 impl Canceller {
@@ -173,6 +203,10 @@ impl Canceller {
         let _ = match self {
             Canceller::Pg(c) => tokio::time::timeout(Duration::from_secs(5), c.cancel()).await,
             Canceller::My(c) => tokio::time::timeout(Duration::from_secs(5), c.cancel()).await,
+            Canceller::Lite(c) => {
+                c.interrupt();
+                Ok(())
+            }
         };
     }
 }
@@ -180,7 +214,7 @@ impl Canceller {
 pub struct Session {
     pub config: Arc<ConnConfig>,
     secrets: Secrets,
-    /// PostgreSQL: the database connected to. MySQL: the default schema.
+    /// PostgreSQL: the database connected to. MySQL: the default schema. SQLite: always "main".
     pub database: String,
     /// Report matched instead of changed rows (MySQL), needed to verify grid edits.
     found_rows: bool,
@@ -193,7 +227,12 @@ pub struct Session {
 
 impl Session {
     pub fn new(config: Arc<ConnConfig>, secrets: Secrets, database: &str, found_rows: bool, tunnels: Arc<Tunnels>) -> Arc<Self> {
-        let database = if database.is_empty() { config.database.trim() } else { database }.to_string();
+        let database = match config.dialect {
+            Dialect::Sqlite => config.default_db(),
+            _ if database.is_empty() => config.database.trim(),
+            _ => database,
+        }
+        .to_string();
         Arc::new(Self {
             config,
             secrets,
@@ -235,6 +274,9 @@ impl Session {
 
     async fn connect(&self) -> Result<Conn> {
         let c = &self.config;
+        if c.dialect == Dialect::Sqlite {
+            return lite::Lite::connect(c).await.map(Conn::Lite);
+        }
         if c.host.trim().is_empty() {
             return Err(Error::msg("Host is empty"));
         }
@@ -250,6 +292,7 @@ impl Session {
                 Dialect::MySql => {
                     my::My::connect(c, &self.secrets, &self.database, port, self.found_rows).await.map(|m| Conn::My(Box::new(m)))
                 }
+                Dialect::Sqlite => unreachable!("has no server"),
             }
         };
         let r = tokio::time::timeout(CONNECT_TIMEOUT * 2, attempt)
@@ -268,6 +311,7 @@ impl Session {
             let alive = match &*guard {
                 Some(Conn::Pg(p)) => !p.is_closed(),
                 Some(Conn::My(m)) => !m.is_closed(),
+                Some(Conn::Lite(l)) => !l.is_closed(),
                 None => false,
             };
             if !alive {
@@ -275,14 +319,17 @@ impl Session {
                 *self.txn.lock().unwrap() = Txn::Idle;
                 *self.canceller.lock().unwrap() = None;
                 if lost_txn {
-                    return Err(Error::msg(
-                        "The connection was lost and the open transaction was rolled back by the server. Run again to reconnect",
-                    ));
+                    return Err(Error::msg(if self.dialect() == Dialect::Sqlite {
+                        "The database file was replaced or removed, so the changes in the open transaction are lost. Run again to open the file that is there now"
+                    } else {
+                        "The connection was lost and the open transaction was rolled back by the server. Run again to reconnect"
+                    }));
                 }
                 let c = self.connect().await?;
                 *self.canceller.lock().unwrap() = Some(match &c {
                     Conn::Pg(p) => Canceller::Pg(p.canceller()),
                     Conn::My(m) => Canceller::My(m.canceller()),
+                    Conn::Lite(l) => Canceller::Lite(l.canceller()),
                 });
                 *guard = Some(c);
             }
@@ -300,6 +347,7 @@ impl Session {
         let txn = match &*guard {
             Some(Conn::Pg(p)) => p.txn,
             Some(Conn::My(m)) => m.txn(),
+            Some(Conn::Lite(l)) => l.txn,
             None => Txn::Idle,
         };
         *self.txn.lock().unwrap() = txn;
@@ -308,8 +356,29 @@ impl Session {
 
     /// Check that we can log in; returns the server version.
     pub async fn ping(&self) -> Result<String> {
-        let r = self.query("select version()").await?;
-        Ok(r.text(0, 0).to_string())
+        let lite = self.dialect() == Dialect::Sqlite;
+        let r = self.query(if lite { "select 'SQLite ' || sqlite_version()" } else { "select version()" }).await?;
+        // A line of its own for what else is worth knowing
+        let warning = self.warning().await.map_or(String::new(), |w| format!("\n{w}"));
+        Ok(format!("{}{warning}", r.text(0, 0)))
+    }
+
+    /// SQLite: why the database can only be read, when that was not asked for.
+    pub async fn warning(&self) -> Option<String> {
+        let found = self.with(async |c: &mut Conn| Ok(if let Conn::Lite(l) = c { l.warning.clone() } else { None })).await;
+        found.ok().flatten()
+    }
+
+    /// Refuse to write to or read from `path` when it is the open SQLite database itself. Even
+    /// closing such a file again would take away the locks SQLite holds on it.
+    pub(crate) fn not_itself(&self, path: &std::path::Path) -> Result<()> {
+        if self.dialect() == Dialect::Sqlite
+            && let id @ Some(_) = lite::file_id(path)
+            && ["", "-wal", "-shm", "-journal"].iter().any(|x| lite::file_id(format!("{}{x}", self.config.file.trim()).as_ref()) == id)
+        {
+            return Err(Error::msg(format!("{} is the open database itself. Choose another file", path.display())));
+        }
+        Ok(())
     }
 
     /// Run a script statement by statement, stopping at the first error. At most `limit` rows
@@ -328,6 +397,7 @@ impl Session {
                         r
                     }
                     Conn::My(m) => m.execute(text, limit).await,
+                    Conn::Lite(l) => l.execute(text, limit).await,
                 })
                 .await;
             let failed = result.is_err();
@@ -345,6 +415,7 @@ impl Session {
             .with(async |c: &mut Conn| match c {
                 Conn::Pg(p) => p.plain(sql, usize::MAX).await,
                 Conn::My(m) => m.execute(sql, usize::MAX).await,
+                Conn::Lite(l) => l.execute(sql, usize::MAX).await,
             })
             .await?;
         Ok(out
@@ -360,8 +431,11 @@ impl Session {
             let txn = match c {
                 Conn::Pg(p) => p.txn,
                 Conn::My(m) => m.txn(),
+                Conn::Lite(l) => l.txn,
             };
             let (begin, commit, rollback) = match txn {
+                // Ask for the right to write at once instead of halfway through.
+                Txn::Idle if matches!(c, Conn::Lite(_)) => ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"),
                 Txn::Idle => ("BEGIN", "COMMIT", "ROLLBACK"),
                 Txn::Open => ("SAVEPOINT burrow_save", "RELEASE SAVEPOINT burrow_save", "ROLLBACK TO SAVEPOINT burrow_save"),
                 Txn::Failed => return Err(Error::msg("Nothing was saved: the open transaction has failed. Roll it back first")),
@@ -369,6 +443,7 @@ impl Session {
             let mut exec = async |s: &str| -> Result<u64> {
                 let r = match c {
                     Conn::Pg(p) => p.plain(s, 0).await?,
+                    Conn::Lite(l) => l.execute(s, 0).await?,
                     Conn::My(m) => {
                         let r = m.execute(s, 0).await?;
                         // Writing the value a row already has still counts as a match.
@@ -412,6 +487,7 @@ impl Session {
         self.with(async |c: &mut Conn| match c {
             Conn::Pg(p) => p.stream(sql, sink).await,
             Conn::My(m) => m.stream(sql, sink).await,
+            Conn::Lite(l) => l.stream(sql, sink).await,
         })
         .await
     }
@@ -419,5 +495,6 @@ impl Session {
 
 pub trait RowSink {
     fn columns(&mut self, cols: &[Column]) -> std::io::Result<()>;
-    fn row(&mut self, cells: &[Option<&str>]) -> std::io::Result<()>;
+    /// `stored` is empty unless the values have types of their own.
+    fn row(&mut self, cells: &[Option<&str>], stored: &[Stored]) -> std::io::Result<()>;
 }

@@ -2,6 +2,7 @@
 //!
 //! The tools connect through the same SSH tunnel as everything else. Passwords are handed over
 //! in the environment, never on the command line where other users could see them.
+//! SQLite needs no tools: see `script`.
 
 use super::*;
 use crate::config::TlsMode;
@@ -9,7 +10,7 @@ use std::{
     io,
     path::Path,
     process::{ExitStatus, Stdio},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -20,7 +21,7 @@ use tokio::{
 pub enum Kind {
     /// A script of SQL statements.
     Sql,
-    /// PostgreSQL's compressed format for pg_restore. MySQL has none: its dumps are SQL.
+    /// PostgreSQL's compressed format for pg_restore. The others have none: their dumps are SQL.
     Dump,
 }
 
@@ -49,9 +50,12 @@ pub struct Options {
 #[derive(Default)]
 pub struct Progress {
     /// Bytes written, or read when importing.
-    pub done: AtomicU64,
+    pub done: Arc<AtomicU64>,
     pub total: AtomicU64,
     stop: Notify,
+    /// The same for SQLite's thread, and what interrupts a statement running there
+    stopped: Arc<AtomicBool>,
+    lite: Mutex<Option<Arc<rusqlite::InterruptHandle>>>,
     /// The process that talks to the server.
     pid: Mutex<Option<u32>>,
 }
@@ -63,7 +67,15 @@ impl Progress {
         if let Some(pid) = *self.pid.lock().unwrap() {
             unsafe { libc::kill(pid as i32, libc::SIGINT) };
         }
+        self.stopped.store(true, Relaxed);
+        if let Some(h) = &*self.lite.lock().unwrap() {
+            h.interrupt();
+        }
         self.stop.notify_one();
+    }
+
+    fn watch(&self) -> script::Watch {
+        script::Watch { done: self.done.clone(), stopped: self.stopped.clone() }
     }
 
     /// Run `work` until it ends or the user stops it.
@@ -95,6 +107,7 @@ impl Drop for Partial {
 #[derive(Debug, PartialEq)]
 enum Content {
     PgArchive,
+    SqliteFile,
     Script,
     Unusable(&'static str),
 }
@@ -103,6 +116,7 @@ fn content(head: &[u8]) -> Content {
     match head {
         [] => Content::Unusable("The file is empty"),
         _ if head.starts_with(b"PGDMP") => Content::PgArchive,
+        _ if head.starts_with(b"SQLite format 3\0") => Content::SqliteFile,
         _ if head.get(257..262) == Some(b"ustar") => Content::PgArchive,
         [0x1f, 0x8b, ..] | [b'P', b'K', 3, 4, ..] | [0x28, 0xb5, 0x2f, 0xfd, ..] | [0xfd, b'7', b'z', ..] | [b'B', b'Z', b'h', ..] => {
             Content::Unusable("The file is compressed. Unpack it first")
@@ -216,7 +230,7 @@ impl Session {
     async fn server(&self) -> Result<u32> {
         Ok(match self.dialect() {
             Dialect::Postgres => self.query("select current_setting('server_version_num')").await?.text(0, 0).parse().unwrap_or(0),
-            Dialect::MySql => self.ping().await.map(|_| 0)?,
+            Dialect::MySql | Dialect::Sqlite => self.ping().await.map(|_| 0)?,
         })
     }
 
@@ -310,6 +324,9 @@ impl Session {
     pub async fn dump(&self, path: &Path, o: Options, p: &Progress) -> Result<u64> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".part");
+        if self.dialect() == Dialect::Sqlite {
+            return p.stoppable(self.dump_lite(path, tmp, o.parts, p)).await;
+        }
         let work = async {
             let server = self.server().await?;
             let hold = self.tunnel().await?;
@@ -342,6 +359,7 @@ impl Session {
                     t.arg("--").arg(&self.database);
                     t
                 }
+                Dialect::Sqlite => unreachable!("needs no tool"),
             };
             let cannot = |e: io::Error| Error::msg(format!("Cannot write {}: {e}", path.display()));
             let file = std::fs::File::create(&tmp).map_err(cannot)?;
@@ -367,6 +385,32 @@ impl Session {
         p.stoppable(work).await
     }
 
+    async fn dump_lite(&self, path: &Path, tmp: std::ffi::OsString, parts: Parts, p: &Progress) -> Result<u64> {
+        self.not_itself(path)?;
+        let cannot = |e: io::Error| Error::msg(format!("Cannot write {}: {e}", path.display()));
+        // Before the file is created, so that nothing is left behind when this fails
+        self.ping().await?;
+        let file = std::fs::File::create(&tmp).map_err(cannot)?;
+        let _partial = Partial(tmp.clone());
+        let out = file.try_clone().map_err(cannot)?;
+        let watch = p.watch();
+        self.on_lite(p, move |db| script::export(db, out, parts, &watch)).await?;
+        file.sync_all().map_err(cannot)?;
+        std::fs::rename(&tmp, path).map_err(cannot)?;
+        Ok(file.metadata().map_or(0, |m| m.len()))
+    }
+
+    async fn on_lite(&self, p: &Progress, job: impl FnOnce(&mut lite::Db) -> Result<()> + Send + 'static) -> Result<()> {
+        self.with(async |c: &mut Conn| {
+            let Conn::Lite(l) = c else { unreachable!("only for SQLite") };
+            *p.lite.lock().unwrap() = Some(l.canceller());
+            let r = l.call(job).await;
+            *p.lite.lock().unwrap() = None;
+            r
+        })
+        .await
+    }
+
     /// Run a SQL script or restore a dump into this database.
     pub async fn restore(&self, path: &Path, p: &Progress) -> Result<()> {
         if self.config.read_only {
@@ -379,15 +423,23 @@ impl Session {
         let d = self.dialect();
         let cannot = |e: io::Error| Error::msg(format!("Cannot read {}: {e}", path.display()));
         let failed = |e: io::Error| Error::msg(e.to_string());
+        self.not_itself(path)?;
         let mut file = tokio::fs::File::open(path).await.map_err(cannot)?;
         let mut head = Vec::new();
         (&mut file).take(512).read_to_end(&mut head).await.map_err(cannot)?;
         let archive = match (content(&head), d) {
             (Content::Unusable(why), _) => return Err(Error::msg(why)),
+            (Content::SqliteFile, _) => return Err(Error::msg("This is a SQLite database, not a script. Open it with + Connection, and export it as .sql to import it elsewhere")),
             (Content::PgArchive, Dialect::MySql) => return Err(Error::msg("This is a PostgreSQL dump. It cannot be imported into MySQL")),
+            (Content::PgArchive, Dialect::Sqlite) => return Err(Error::msg("This is a PostgreSQL dump. It cannot be imported into SQLite")),
             (Content::PgArchive, _) => true,
             (Content::Script, _) => false,
         };
+        if d == Dialect::Sqlite {
+            p.total.store(file.metadata().await.map_err(cannot)?.len(), Relaxed);
+            let (path, watch) = (path.to_path_buf(), p.watch());
+            return self.on_lite(p, move |db| script::import(db, &path, &watch)).await;
+        }
         let server = self.server().await?;
         let hold = self.tunnel().await?;
         let tunnel = hold.as_ref().map(|t| t.local_port);
@@ -404,6 +456,7 @@ impl Session {
                 t.args(["--binary-mode", "--batch"]).arg(format!("--database={}", self.database));
                 t
             }
+            Dialect::Sqlite => unreachable!("handled above"),
         };
         // Everything is piped through here: an archive becomes a script on the way.
         let mut source = None;
@@ -461,6 +514,7 @@ mod tests {
     #[test]
     fn recognises_files() {
         assert_eq!(content(b"PGDMP\x01\x0f"), Content::PgArchive);
+        assert_eq!(content(b"SQLite format 3\0\x10\0"), Content::SqliteFile);
         assert_eq!(content("-- é\nselect 1;".as_bytes()), Content::Script);
         for bad in [&b""[..], b"\x1f\x8b\x08", b"PK\x03\x04", b"ab\0c", b"\xff\xfes\0"] {
             assert!(matches!(content(bad), Content::Unusable(_)), "{bad:?}");

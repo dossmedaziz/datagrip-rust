@@ -128,6 +128,10 @@ fn operator(b: &[u8], d: Dialect) -> usize {
             }
             n
         }
+        Dialect::Sqlite => {
+            let ops: [&[u8]; 10] = [b"->>", b"->", b"<>", b"!=", b"==", b"<=", b">=", b"||", b"<<", b">>"];
+            ops.iter().find(|o| b.starts_with(o)).map_or(usize::from(b.first().is_some_and(|c| b"+-*/<>=~%&|".contains(c))), |o| o.len())
+        }
         Dialect::MySql => {
             let ops: [&[u8]; 11] = [b"<=>", b"->>", b"->", b"<>", b"!=", b"<=", b">=", b"&&", b"||", b"<<", b">>"];
             ops.iter().find(|o| b.starts_with(o)).map_or(usize::from(b.first().is_some_and(|c| b"+-*/<>=~!%^&|".contains(c))), |o| o.len())
@@ -799,6 +803,10 @@ fn statement(src: &str, d: Dialect) -> Option<String> {
         return None;
     }
     let nodes = parse(&u)?;
+    // What a SQLite module makes of its arguments is its own business.
+    if nodes[0].is("create") && nodes.get(1).is_some_and(|n| n.is("virtual")) {
+        return None;
+    }
     let mut p = Printer::new();
     let has = |w: &str| nodes.iter().position(|n| n.is(w));
     let table = has("table").filter(|_| nodes[0].is("create")).and_then(|t| {
@@ -953,6 +961,21 @@ from t"
     }
 
     #[test]
+    fn sqlite() {
+        let lite = |s: &str| check(s, Sqlite);
+        assert_eq!(
+            lite("insert or replace into [my t](a,b) values(?1,x'ff'),(:a,-1) on conflict(a) do update set b=excluded.b returning rowid"),
+            "insert or replace into [my t] (a, b)\nvalues (?1, x'ff'),\n       (:a, -1)\non conflict (a) do update set b = excluded.b\nreturning rowid"
+        );
+        assert_eq!(lite("select a->>'$.x',b==1,`c d`,a||b from t where a is not b and c glob 'x*'"), "select a ->> '$.x', b == 1, `c d`, a || b\nfrom t\nwhere a is not b\n  and c glob 'x*'");
+        assert_eq!(lite("create table t(id integer primary key,name text) strict,without rowid"), "create table t\n(\n    id   integer primary key,\n    name text\n) strict, without rowid");
+        for s in ["create trigger x after insert on t begin  update t set a=1;  end", "create virtual table f using fts5(a,  content='')"] {
+            assert_eq!(lite(s), s);
+        }
+        assert_eq!(lite("pragma  table_info( t )"), "pragma table_info(t)");
+    }
+
+    #[test]
     fn comments_survive() {
         assert_eq!(
             pg("-- top\nselect a, -- first\nb /* two */, c -- last\n-- about the table\nfrom t where a=1 -- one\nand b=2;  -- end\nselect 2"),
@@ -995,7 +1018,7 @@ select 2"
     #[test]
     fn half_typed_sql() {
         let all = "with a as (select case when x then 'é' else \"q\" end from t -- c\n where b in (1,2)) insert into t(a) values (1,e'\\'') on conflict do nothing; update t set a=b->>'x' /* z */ where a[1]=$1::int; create table t(id int, primary key(id)); delete from `x`;select 1.5e-3--1";
-        for d in [Postgres, MySql] {
+        for d in [Postgres, MySql, Sqlite] {
             for (i, _) in all.char_indices() {
                 check(&all[..i], d);
                 check(&all[i..], d);

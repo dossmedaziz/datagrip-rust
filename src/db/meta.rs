@@ -1,6 +1,6 @@
 //! Reading the catalog: databases, schemas, tables, columns, keys and DDL.
 
-use super::{Column, Error, Origin, Result, ResultSet, Session};
+use super::{Column, Error, Origin, Result, ResultSet, Session, Stored, lite};
 use crate::export;
 use crate::sql::{self, Dialect, quote_ident, quote_str};
 
@@ -12,6 +12,8 @@ pub enum Kind {
     Foreign,
     Sequence,
     Routine,
+    /// SQLite only. The others show triggers in the definition of their table.
+    Trigger,
 }
 
 #[derive(Clone, Debug)]
@@ -21,7 +23,7 @@ pub struct Object {
     /// Planner estimate; negative when unknown.
     pub rows: i64,
     pub bytes: i64,
-    /// Routines: argument list. Tables: comment.
+    /// Routines: argument list. Triggers: their table. Tables: comment.
     pub info: String,
     /// PostgreSQL routines only.
     pub oid: String,
@@ -70,6 +72,8 @@ pub struct TableInfo {
     pub foreign_keys: Vec<ForeignKey>,
     /// Columns that identify one row: the primary key or a unique index without NULLs.
     pub key: Vec<String>,
+    /// SQLite: the name under which every row's hidden number can be read, when that is the key.
+    pub rowid: Option<String>,
 }
 
 fn list(s: &str) -> Vec<String> {
@@ -92,12 +96,13 @@ pub async fn databases(s: &Session) -> Result<Vec<String>> {
                 "select schema_name from information_schema.schemata order by \
                  schema_name in ('information_schema','mysql','performance_schema','sys'), schema_name"
             }
+            Dialect::Sqlite => "select 'main' from (select count(*) from sqlite_master)",
         })
         .await?;
     Ok((0..r.rows()).map(|i| r.text(i, 0).to_string()).collect())
 }
 
-/// Schemas with their objects. For MySQL this is the database itself as a single schema.
+/// Schemas with their objects. For MySQL and SQLite this is the database itself as a single schema.
 pub async fn schemas(s: &Session, database: &str) -> Result<Vec<Schema>> {
     let (names, objs, routines) = match s.dialect() {
         Dialect::Postgres => (
@@ -143,6 +148,16 @@ pub async fn schemas(s: &Session, database: &str) -> Result<Vec<Schema>> {
                 .await?,
             )
         }
+        // Shadow tables hold the insides of virtual tables, such as full-text indexes.
+        Dialect::Sqlite => (
+            s.query("select 'main', 0").await?,
+            s.query(
+                "select 'main', name, case type when 'view' then 'v' else 'r' end, -1, 0, '', '' from pragma_table_list \
+                 where schema = 'main' and type <> 'shadow' and name not like 'sqlite\\_%' escape '\\' order by name collate nocase",
+            )
+            .await?,
+            s.query("select 'main', name, 'T', -1, 0, tbl_name, '' from sqlite_master where type = 'trigger' order by name collate nocase").await?,
+        ),
     };
     let mut out: Vec<Schema> = (0..names.rows())
         .map(|i| Schema { name: names.text(i, 0).into(), system: names.text(i, 1) == "t", objects: vec![] })
@@ -158,6 +173,7 @@ pub async fn schemas(s: &Session, database: &str) -> Result<Vec<Schema>> {
                     "f" => Kind::Foreign,
                     "S" | "SEQUENCE" => Kind::Sequence,
                     "F" => Kind::Routine,
+                    "T" => Kind::Trigger,
                     _ => Kind::Table,
                 },
                 rows: r.text(i, 3).parse().unwrap_or(-1),
@@ -174,6 +190,7 @@ pub async fn schemas(s: &Session, database: &str) -> Result<Vec<Schema>> {
 
 pub async fn table(s: &Session, schema: &str, name: &str) -> Result<TableInfo> {
     let d = s.dialect();
+    let mut kind = ResultSet::default();
     let mut t = TableInfo::default();
     let (cols, idx, fks) = match d {
         Dialect::Postgres => {
@@ -241,6 +258,45 @@ pub async fn table(s: &Session, schema: &str, name: &str) -> Result<TableInfo> {
                 .await?,
             )
         }
+        Dialect::Sqlite => {
+            let (n, m) = (quote_str(name, d), quote_str(schema, d));
+            // Is it a table whose rows have a number, and is that number a column with a name?
+            kind = s
+                .query(&format!(
+                    "select l.type = 'table' and not l.wr, \
+                       l.type = 'table' and not l.wr and not exists (select 1 from pragma_index_list({n}, {m}) where origin = 'pk') \
+                     from pragma_table_list({n}) l where l.schema = {m}"
+                ))
+                .await?;
+            // Otherwise SQLite lets a primary key be NULL.
+            let firm = if kind.rows() > 0 && (kind.text(0, 1) == "1" || kind.text(0, 0) == "0") { "pk > 0" } else { "0" };
+            (
+                // hidden: 1 is internal to a virtual table, 2 and 3 are computed.
+                s.query(&format!(
+                    "select name, type, not \"notnull\" and not ({firm}), coalesce(dflt_value, ''), hidden in (2, 3), '', pk \
+                     from pragma_table_xinfo({n}, {m}) where hidden <> 1 order by cid"
+                ))
+                .await?,
+                s.query(&format!(
+                    "select i.name, i.\"unique\", i.origin = 'pk', \
+                       case when not i.partial and min(x.cid) >= 0 then group_concat(x.name, char(31) order by x.seqno) end, \
+                       coalesce((select sql from sqlite_master where type = 'index' and name = i.name), \
+                         'UNIQUE (' || group_concat(x.name, ', ' order by x.seqno) || ')') \
+                     from pragma_index_list({n}, {m}) i join pragma_index_xinfo(i.name, {m}) x on x.\"key\" \
+                     group by i.name order by i.origin <> 'pk', i.name"
+                ))
+                .await?,
+                // A key that names no columns means the primary key of the other table.
+                s.query(&format!(
+                    "select 'fk_' || f.id, group_concat(f.\"from\", char(31) order by f.seq), {m}, \
+                       coalesce((select name from pragma_table_list where schema = {m} and lower(name) = lower(f.\"table\")), f.\"table\"), \
+                       coalesce(group_concat(f.\"to\", char(31) order by f.seq), \
+                         (select group_concat(name, char(31) order by pk) from pragma_table_info(f.\"table\", {m}) where pk > 0)) \
+                     from pragma_foreign_key_list({n}, {m}) f group by f.id, f.\"table\" order by f.id"
+                ))
+                .await?,
+            )
+        }
     };
     let yes = |v: &str| v == "t" || v == "1";
     for i in 0..cols.rows() {
@@ -284,6 +340,19 @@ pub async fn table(s: &Session, schema: &str, name: &str) -> Result<TableInfo> {
         .or_else(|| t.indexes.iter().find(solid))
         .map(|i| i.columns.clone())
         .unwrap_or_default();
+    if kind.rows() > 0 {
+        // No index belongs to a primary key that is the row number itself.
+        let mut pk: Vec<(u32, &str)> = (0..cols.rows()).filter_map(|i| Some((cols.text(i, 6).parse().ok()?, cols.text(i, 0)))).filter(|p| p.0 > 0).collect();
+        pk.sort();
+        if !pk.is_empty() {
+            t.key = pk.into_iter().map(|p| p.1.to_string()).collect();
+        } else if t.key.is_empty() && kind.text(0, 0) == "1" {
+            // Every row can still be told by its number, unless columns have taken all its names.
+            let free = |n: &&str| !t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n));
+            t.rowid = ["rowid", "_rowid_", "oid"].into_iter().find(free).map(String::from);
+            t.key = t.rowid.iter().cloned().collect();
+        }
+    }
     Ok(t)
 }
 
@@ -294,6 +363,7 @@ pub async fn ddl(s: &Session, schema: &str, o: &Object) -> Result<String> {
         let what = match o.kind {
             Kind::View => "VIEW",
             Kind::Sequence => "SEQUENCE",
+            Kind::Trigger => "TRIGGER",
             Kind::Routine if o.info.eq_ignore_ascii_case("procedure") => "PROCEDURE",
             Kind::Routine => "FUNCTION",
             _ => "TABLE",
@@ -304,6 +374,17 @@ pub async fn ddl(s: &Session, schema: &str, o: &Object) -> Result<String> {
             0 => Err(Error::msg("The server returned no definition")),
             _ => Ok(r.get(0, col).map_or("-- No permission to read this definition".into(), |t| format!("{t};\n"))),
         };
+    }
+    if d == Dialect::Sqlite {
+        let n = quote_str(&o.name, d);
+        // The object itself, then what belongs to it
+        let which = match o.kind {
+            Kind::Trigger => format!("type = 'trigger' and name = {n}"),
+            _ => format!("(type in ('table', 'view') and name = {n}) or (type in ('index', 'trigger') and tbl_name = {n})"),
+        };
+        let r = s.query(&format!("select sql from sqlite_master where sql is not null and ({which}) order by type in ('index', 'trigger'), type, name")).await?;
+        let all: Vec<String> = (0..r.rows()).map(|i| format!("{};\n", r.text(i, 0))).collect();
+        return if all.is_empty() { Err(Error::msg(format!("{} no longer exists", o.name))) } else { Ok(all.join("\n")) };
     }
     let reg = quote_str(&full, d) + "::regclass";
     match o.kind {
@@ -326,6 +407,8 @@ pub async fn ddl(s: &Session, schema: &str, o: &Object) -> Result<String> {
                 if r.text(0, 6) == "t" { " CYCLE" } else { "" }
             ))
         }
+        // Shown with their table
+        Kind::Trigger => Err(Error::msg("Triggers are shown in the definition of their table")),
         Kind::Table | Kind::Foreign => {
             let cols = s
                 .query(&format!(
@@ -451,9 +534,24 @@ pub async fn source(s: &Session, query: &str, columns: &[Column]) -> std::result
             });
             (schema.clone(), table.clone(), names.collect())
         }
+        Origin::Lite { schema, table, .. } => {
+            if !table.eq_ignore_ascii_case(&from) {
+                return Err("this is a view".into());
+            }
+            if schema != "main" {
+                return Err("only tables in the database file itself can be edited".into());
+            }
+            let names = columns.iter().map(|c| match &c.origin {
+                Some(Origin::Lite { schema: s, table: t, column }) if s == schema && t == table => Some(column.clone()),
+                _ => None,
+            });
+            (schema.clone(), table.clone(), names.collect())
+        }
     };
     let info = table(s, &schema, &name).await.map_err(fail)?;
-    if info.key.is_empty() {
+    // SQLite reports the row number as `rowid` whatever name was used, which would be mistaken for a
+    // column of that name.
+    if info.key.is_empty() || info.rowid.as_ref().is_some_and(|r| r != "rowid") {
         return Err(format!("{name} has no primary key"));
     }
     if let Some(k) = info.key.iter().find(|k| !names.iter().flatten().any(|n| &n == k)) {
@@ -486,33 +584,46 @@ pub fn change_sql(table: &str, cols: &[Column], rs: &ResultSet, key: &[String], 
     let col = |n: &str| -> Column {
         cols.iter().find(|c| c.name == n).cloned().unwrap_or(Column { name: n.into(), ..Default::default() })
     };
-    let lit = |n: &str, v: Option<&str>| export::literal(v, &col(n), d);
+    // A new value for a cell that held `old`
+    let lit = |n: &str, v: Option<&str>, old: Stored| -> Result<String> {
+        let c = col(n);
+        let kind = match v {
+            Some(v) if d == Dialect::Sqlite => lite::entered(v, old, &c.type_name).map_err(|e| Error::msg(format!("{n}: {e}")))?,
+            _ => Stored::Any,
+        };
+        Ok(export::literal(v, &c, kind, d))
+    };
+    let at = |n: &str| cols.iter().position(|c| c.name == n);
     let filter = |row: usize| -> Result<String> {
         if key.is_empty() {
             return Err(Error::msg("This table has no primary key, so rows cannot be edited safely"));
         }
         let mut parts = vec![];
         for k in key {
-            let i = cols
-                .iter()
-                .position(|c| &c.name == k)
-                .ok_or_else(|| Error::msg(format!("Key column {k} is missing from the result")))?;
-            parts.push(format!("{} = {}", quote_ident(k, d), export::literal(rs.get(row, i), &cols[i], d)));
+            let i = at(k).ok_or_else(|| Error::msg(format!("Key column {k} is missing from the result")))?;
+            let (v, stored) = (rs.get(row, i), rs.stored(row, i));
+            if stored == Stored::Cut {
+                return Err(Error::msg(format!("The value of the key column {k} is too long to find the row by")));
+            }
+            // SQLite allows NULL in most primary keys.
+            let is = if v.is_some() { "=" } else { "IS" };
+            parts.push(format!("{} {is} {}", quote_ident(k, d), export::literal(v, &cols[i], stored, d)));
         }
         Ok(parts.join(" AND "))
     };
     Ok(match ch {
         Change::Insert(v) if v.is_empty() => match d {
-            Dialect::Postgres => format!("INSERT INTO {table} DEFAULT VALUES"),
+            Dialect::Postgres | Dialect::Sqlite => format!("INSERT INTO {table} DEFAULT VALUES"),
             Dialect::MySql => format!("INSERT INTO {table} () VALUES ()"),
         },
         Change::Insert(v) => {
             let names: Vec<_> = v.iter().map(|(n, _)| quote_ident(n, d)).collect();
-            let vals: Vec<_> = v.iter().map(|(n, x)| lit(n, x.as_deref())).collect();
+            let vals: Vec<_> = v.iter().map(|(n, x)| lit(n, x.as_deref(), Stored::Any)).collect::<Result<_>>()?;
             format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), vals.join(", "))
         }
         Change::Update { row, set } => {
-            let set: Vec<_> = set.iter().map(|(n, x)| format!("{} = {}", quote_ident(n, d), lit(n, x.as_deref()))).collect();
+            let old = |n: &str| at(n).map_or(Stored::Any, |i| rs.stored(*row, i));
+            let set: Vec<_> = set.iter().map(|(n, x)| Ok(format!("{} = {}", quote_ident(n, d), lit(n, x.as_deref(), old(n))?))).collect::<Result<_>>()?;
             format!("UPDATE {table} SET {} WHERE {}", set.join(", "), filter(*row)?)
         }
         Change::Delete { row } => format!("DELETE FROM {table} WHERE {}", filter(*row)?),

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum Dialect {
     Postgres,
     MySql,
+    Sqlite,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,7 +57,7 @@ pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             }
             b'-' if b.get(i + 1) == Some(&b'-')
                 // MySQL requires whitespace after `--`; otherwise it is a double minus.
-                && (dialect == Dialect::Postgres
+                && (dialect != Dialect::MySql
                     || b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace())) =>
             {
                 i = line_end(b, i);
@@ -82,8 +83,13 @@ pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
                 i = quoted_end(b, i, b'"', false);
                 Tok::QuotedIdent
             }
-            b'`' if dialect == Dialect::MySql => {
+            b'`' if dialect != Dialect::Postgres => {
                 i = quoted_end(b, i, b'`', false);
+                Tok::QuotedIdent
+            }
+            // SQLite also takes the quotes of SQL Server, which have no way to contain a `]`.
+            b'[' if dialect == Dialect::Sqlite => {
+                i = b[i..].iter().position(|&c| c == b']').map_or(b.len(), |p| i + p + 1);
                 Tok::QuotedIdent
             }
             b'$' if dialect == Dialect::Postgres && dollar_tag(b, i).is_some() => {
@@ -190,6 +196,9 @@ pub struct Stmt {
 /// Split a script into statements. Understands quoting, comments, routine bodies and
 /// MySQL's `DELIMITER` client command. Ranges exclude the terminator.
 pub fn split(sql: &str, dialect: Dialect) -> Vec<Stmt> {
+    if dialect == Dialect::Sqlite {
+        return split_sqlite(sql);
+    }
     let toks = tokenize(sql, dialect);
     let mut out = Vec::new();
     let mut delim: String = ";".into();
@@ -263,6 +272,152 @@ pub fn split(sql: &str, dialect: Dialect) -> Vec<Stmt> {
     out
 }
 
+/// Where a SQLite statement ends. SQLite's own rule, from sqlite3_complete(): at a semicolon, except
+/// that a CREATE TRIGGER ends at `; END;`. Names like `begin` or `end` in its body do not matter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Part {
+    #[default]
+    Start,
+    Normal,
+    Explain,
+    Create,
+    Trigger,
+    /// In a trigger after a semicolon, and after the END behind it
+    Semicolon,
+    End,
+}
+
+impl Part {
+    /// Move past one token. Returns to `Start` at the end of a statement.
+    fn step(self, word: &[u8]) -> Self {
+        use Part::*;
+        let is = |w: &str| word.eq_ignore_ascii_case(w.as_bytes());
+        match self {
+            Trigger | Semicolon | End if word == b";" => if self == End { Start } else { Semicolon },
+            Trigger | Semicolon | End => if self == Semicolon && is("end") { End } else { Trigger },
+            _ if word == b";" => Start,
+            Start if is("explain") => Explain,
+            Start | Explain if is("create") => Create,
+            // EXPLAIN QUERY PLAN
+            Explain if is("query") || is("plan") => Explain,
+            Create if is("temp") || is("temporary") => Create,
+            Create if is("trigger") => Trigger,
+            _ => Normal,
+        }
+    }
+}
+
+fn split_sqlite(sql: &str) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    let mut part = Part::Start;
+    let mut open: Option<Stmt> = None;
+    for t in tokenize(sql, Dialect::Sqlite).into_iter().filter(|t| t.kind != Tok::Comment) {
+        let word = if matches!(t.kind, Tok::Word | Tok::Punct) { t.text(sql).as_bytes() } else { b"" };
+        part = part.step(word);
+        if part == Part::Start {
+            out.extend(open.take());
+        } else {
+            open.get_or_insert(Stmt { start: t.start, end: 0 }).end = t.end;
+        }
+    }
+    out.extend(open);
+    out
+}
+
+/// Finds the ends of SQLite statements in a script that arrives in pieces of any size.
+#[derive(Default)]
+pub struct Splitter {
+    part: Part,
+    lex: Lex,
+    word: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Lex {
+    #[default]
+    Plain,
+    Word,
+    /// Until this byte. A doubled quote ends one string and starts the next, which is as good.
+    Quoted(u8),
+    /// After a `-` or `/` that may start a comment
+    Dash,
+    Slash,
+    Line,
+    /// In a comment, and whether the last byte was a `*`
+    Block(bool),
+}
+
+impl Splitter {
+    /// Look at the next byte. True when it is the semicolon that ends a statement.
+    pub fn push(&mut self, b: u8) -> bool {
+        match self.lex {
+            Lex::Word if is_word(b) => {
+                // No word that matters is longer.
+                if self.word.len() < 10 {
+                    self.word.push(b);
+                }
+                return false;
+            }
+            Lex::Word => {
+                self.part = self.part.step(&self.word);
+                self.word.clear();
+            }
+            Lex::Quoted(q) => {
+                if b == q {
+                    self.lex = Lex::Plain;
+                }
+                return false;
+            }
+            Lex::Line => {
+                if b == b'\n' {
+                    self.lex = Lex::Plain;
+                }
+                return false;
+            }
+            Lex::Block(star) => {
+                self.lex = if star && b == b'/' { Lex::Plain } else { Lex::Block(b == b'*') };
+                return false;
+            }
+            Lex::Dash if b == b'-' => {
+                self.lex = Lex::Line;
+                return false;
+            }
+            Lex::Slash if b == b'*' => {
+                self.lex = Lex::Block(false);
+                return false;
+            }
+            Lex::Dash | Lex::Slash => self.part = self.part.step(b""),
+            Lex::Plain => {}
+        }
+        self.lex = Lex::Plain;
+        match b {
+            _ if b.is_ascii_whitespace() => {}
+            b'-' => self.lex = Lex::Dash,
+            b'/' => self.lex = Lex::Slash,
+            b'\'' | b'"' | b'`' | b'[' => {
+                self.part = self.part.step(b"");
+                self.lex = Lex::Quoted(if b == b'[' { b']' } else { b });
+            }
+            // Digits too: what follows them is not a word of its own.
+            _ if is_word(b) => {
+                self.word.push(b);
+                self.lex = Lex::Word;
+            }
+            _ => {
+                let inside = self.part != Part::Start;
+                self.part = self.part.step(&[b]);
+                return inside && self.part == Part::Start;
+            }
+        }
+        false
+    }
+
+    /// Nothing but whitespace, comments and semicolons since the last statement.
+    pub fn is_between(&self) -> bool {
+        self.part == Part::Start && !matches!(self.lex, Lex::Word | Lex::Quoted(_) | Lex::Dash | Lex::Slash)
+    }
+}
+
 pub(crate) fn creates_routine(sql: &str, toks: &[Token], dialect: Dialect) -> bool {
     toks.iter()
         .filter(|t| t.kind != Tok::Comment)
@@ -271,7 +426,8 @@ pub(crate) fn creates_routine(sql: &str, toks: &[Token], dialect: Dialect) -> bo
         .any(|t| {
             t.is(sql, "procedure")
                 || t.is(sql, "function")
-                || (dialect == Dialect::MySql && (t.is(sql, "trigger") || t.is(sql, "event")))
+                || (dialect != Dialect::Postgres && t.is(sql, "trigger"))
+                || (dialect == Dialect::MySql && t.is(sql, "event"))
         })
 }
 
@@ -356,6 +512,9 @@ pub fn single_table(sql: &str, dialect: Dialect) -> Option<String> {
     match name.kind {
         Tok::Word => Some(text.to_string()),
         Tok::QuotedIdent => {
+            if let Some(t) = text.strip_prefix('[') {
+                return Some(t.strip_suffix(']')?.to_string());
+            }
             let q = &text[..1];
             Some(text.strip_prefix(q)?.strip_suffix(q)?.replace(&q.repeat(2), q))
         }
@@ -382,13 +541,14 @@ pub fn danger(sql: &str, dialect: Dialect) -> Option<&'static str> {
         "update" if !has_word(sql, dialect, "where") => Some("UPDATE without WHERE changes every row"),
         "drop" => Some("DROP permanently removes the object and its data"),
         "truncate" => Some("TRUNCATE removes every row"),
+        "pragma" if dialect == Dialect::Sqlite && has_word(sql, dialect, "writable_schema") => Some("Writing to the schema table directly can make the database unreadable"),
         _ => None,
     }
 }
 
 pub fn quote_ident(name: &str, dialect: Dialect) -> String {
     match dialect {
-        Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::Postgres | Dialect::Sqlite => format!("\"{}\"", name.replace('"', "\"\"")),
         Dialect::MySql => format!("`{}`", name.replace('`', "``")),
     }
 }
@@ -397,20 +557,22 @@ pub fn quote_ident(name: &str, dialect: Dialect) -> String {
 pub fn ident(name: &str, dialect: Dialect) -> String {
     let b = name.as_bytes();
     let simple = !b.is_empty()
-        && (b[0].is_ascii_lowercase() || b[0] == b'_' || (dialect == Dialect::MySql && b[0].is_ascii_uppercase()))
+        && (b[0].is_ascii_lowercase() || b[0] == b'_' || (dialect != Dialect::Postgres && b[0].is_ascii_uppercase()))
         && b.iter().all(|&c| {
             c.is_ascii_lowercase()
                 || c.is_ascii_digit()
                 || c == b'_'
-                || (dialect == Dialect::MySql && c.is_ascii_uppercase())
+                || (dialect != Dialect::Postgres && c.is_ascii_uppercase())
         })
-        && !is_keyword(name);
+        && !is_keyword(name, dialect);
     if simple { name.to_string() } else { quote_ident(name, dialect) }
 }
 
 pub fn quote_str(s: &str, dialect: Dialect) -> String {
     match dialect {
-        Dialect::Postgres => format!("'{}'", s.replace('\'', "''")),
+        // SQLite stops reading at a zero byte, wherever it is.
+        Dialect::Sqlite if s.contains('\0') => format!("('{}')", s.replace('\'', "''").replace('\0', "'||char(0)||'")),
+        Dialect::Postgres | Dialect::Sqlite => format!("'{}'", s.replace('\'', "''")),
         // Sessions always run without NO_BACKSLASH_ESCAPES, see db::my.
         Dialect::MySql => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
     }
@@ -420,7 +582,7 @@ pub fn qualified(schema: &str, name: &str, dialect: Dialect) -> String {
     format!("{}.{}", quote_ident(schema, dialect), quote_ident(name, dialect))
 }
 
-pub const KEYWORDS: &[&str] = &[
+const KEYWORDS: &[&str] = &[
     "ADD", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "AS", "ASC", "AUTO_INCREMENT", "BEGIN", "BETWEEN", "BIGINT",
     "BOOLEAN", "BY", "CASCADE", "CASE", "CAST", "CHAR", "CHECK", "COALESCE", "COLUMN", "COMMENT", "COMMIT",
     "CONCAT", "CONSTRAINT", "COUNT", "CREATE", "CROSS", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATABASE", "DATE",
@@ -436,8 +598,28 @@ pub const KEYWORDS: &[&str] = &[
     "VIEW", "WHEN", "WHERE", "WINDOW", "WITH", "AVG",
 ];
 
-pub fn is_keyword(w: &str) -> bool {
-    KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
+/// What only SQLite has, or only SQLite reserves.
+const SQLITE_KEYWORDS: &[&str] = &[
+    "ABORT", "AFTER", "ALWAYS", "ATTACH", "AUTOINCREMENT", "BEFORE", "BLOB", "COLLATE", "CONFLICT", "DEFERRABLE", "DEFERRED",
+    "DETACH", "DO", "EACH", "ESCAPE", "EXCLUSIVE", "FAIL", "FILTER", "GENERATED", "GLOB", "GROUP_CONCAT", "IGNORE", "IMMEDIATE",
+    "INDEXED", "INSTEAD", "ISNULL", "JULIANDAY", "MATCH", "NATURAL", "NOTHING", "NOTNULL", "OF", "PLAN", "PRAGMA", "QUERY", "RAISE",
+    "REAL", "REGEXP", "REINDEX", "RELEASE", "ROW", "ROWID", "SAVEPOINT", "STORED", "STRFTIME", "STRICT", "TEMP", "VACUUM", "VIRTUAL",
+    "WITHOUT",
+];
+/// What SQLite does not have.
+const NOT_SQLITE: &[&str] = &[
+    "AUTO_INCREMENT", "COMMENT", "DESCRIBE", "EXTRACT", "FUNCTION", "GRANT", "ILIKE", "INTERVAL", "JSONB", "LATERAL", "MODIFY",
+    "NOW", "PROCEDURE", "REVOKE", "SCHEMA", "SEQUENCE", "SERIAL", "SHOW", "TIMESTAMPTZ", "TRUNCATE", "USE", "USER", "UUID",
+];
+
+pub fn keywords(d: Dialect) -> impl Iterator<Item = &'static str> {
+    let lite = d == Dialect::Sqlite;
+    let all = KEYWORDS.iter().filter(move |k| !(lite && NOT_SQLITE.contains(k)));
+    all.chain(if lite { SQLITE_KEYWORDS } else { &[] }).copied()
+}
+
+pub fn is_keyword(w: &str, d: Dialect) -> bool {
+    keywords(d).any(|k| k.eq_ignore_ascii_case(w))
 }
 
 #[cfg(test)]
@@ -477,6 +659,25 @@ mod tests {
         assert_eq!(parts(s, MySql), ["create procedure q() begin select 1; end", "select 2"]);
         let s = "delimiter $$\nselect 1$$\nselect 2; $$";
         assert_eq!(parts(s, MySql), ["select 1", "select 2;"]);
+    }
+
+    #[test]
+    fn splits_sqlite() {
+        let t = "create temp trigger x after update on t begin update t set end = case when new.a then 1 else 2 end; select 'a;END;'; end";
+        let u = "CREATE TRIGGER [a;b] BEFORE INSERT ON t BEGIN SELECT 1; END";
+        let s = format!("{t}; select [a;b], `c;d`, \"e;f\" -- ;\n;; /* ; */ explain query plan {u};begin;select 1;end;select 5--1;\n/2");
+        let want = [t, "select [a;b], `c;d`, \"e;f\"", &format!("explain query plan {u}"), "begin", "select 1", "end", "select 5--1;\n/2"];
+        assert_eq!(parts(&s, Sqlite), want);
+        assert_eq!(parts("create table trigger_log(a); select 1", Sqlite), ["create table trigger_log(a)", "select 1"]);
+        // Read byte by byte, a script ends its statements in the same places.
+        for s in [&s, "select 'it''s;' ; -- x\n ;/**/;/***/ select a-1;- 1;1/2;", "'", "create trigger t begin select 1; end", "1.5e3;END;x'00';é;"] {
+            let mut f = Splitter::default();
+            let ends: Vec<usize> = s.bytes().enumerate().filter_map(|(i, b)| f.push(b).then_some(i)).collect();
+            let all = split(s, Sqlite);
+            let want: Vec<usize> = all.iter().take(ends.len()).map(|p| p.end).collect();
+            assert!(ends.iter().zip(&want).all(|(e, w)| e >= w) && all.windows(2).zip(&ends).all(|(p, e)| *e < p[1].start), "{s}: {ends:?} {all:?}");
+            assert_eq!(all.len(), ends.len() + usize::from(!f.is_between()), "{s}");
+        }
     }
 
     #[test]
@@ -537,6 +738,11 @@ mod tests {
         assert_eq!(quote_ident("a\"b", Postgres), "\"a\"\"b\"");
         assert_eq!(quote_str("a'\\", MySql), "'a''\\\\'");
         assert_eq!(quote_str("a'\\", Postgres), "'a''\\'");
+        assert_eq!(quote_str("a'\\", Sqlite), "'a''\\'");
+        assert_eq!(quote_str("a\0'", Sqlite), "('a'||char(0)||'''')");
+        assert_eq!(single_table("select * from main.[my t] where a", Sqlite).as_deref(), Some("my t"));
+        assert_eq!((ident("Users", Sqlite), ident("rowid", Sqlite), ident("user", Sqlite)), ("Users".into(), "\"rowid\"".into(), "user".into()));
+        assert!(danger("pragma writable_schema=1", Sqlite).is_some() && danger("pragma table_info(t)", Sqlite).is_none());
         assert_eq!(ident("user", Postgres), "\"user\"");
         assert_eq!(ident("Users", Postgres), "\"Users\"");
         assert_eq!(ident("users", Postgres), "users");
@@ -544,8 +750,8 @@ mod tests {
 
     #[test]
     fn tokenizer_survives_junk() {
-        for s in ["'", "\"", "$", "$a", "$$", "/*", "é'ü", "\\", "'\\", "`", "--", "#", "1e", "E'"] {
-            for d in [Postgres, MySql] {
+        for s in ["'", "\"", "$", "$a", "$$", "/*", "é'ü", "\\", "'\\", "`", "--", "#", "1e", "E'", "[", "[a", "x'"] {
+            for d in [Postgres, MySql, Sqlite] {
                 for t in tokenize(s, d) { let _ = t.text(s); }
                 split(s, d);
             }

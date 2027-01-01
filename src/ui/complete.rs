@@ -44,7 +44,7 @@ pub struct Item {
 fn unquote(t: &Token, s: &str) -> String {
     let x = t.text(s);
     if t.kind == Tok::QuotedIdent && x.len() >= 2 {
-        let q = &x[..1];
+        let q = if x.starts_with('[') { "]" } else { &x[..1] };
         x[1..x.len() - 1].replace(&q.repeat(2), q)
     } else {
         x.to_string()
@@ -55,7 +55,7 @@ fn unquote(t: &Token, s: &str) -> String {
 pub fn tables(s: &str, d: Dialect) -> Vec<TableRef> {
     let toks: Vec<Token> = sql::tokenize(s, d).into_iter().filter(|t| t.kind != Tok::Comment).collect();
     let name = |i: usize| toks.get(i).filter(|t| matches!(t.kind, Tok::Word | Tok::QuotedIdent));
-    let plain = |i: usize| name(i).filter(|t| t.kind == Tok::QuotedIdent || !sql::is_keyword(t.text(s)));
+    let plain = |i: usize| name(i).filter(|t| t.kind == Tok::QuotedIdent || !sql::is_keyword(t.text(s), d));
     let punct = |i: usize, p: &str| toks.get(i).is_some_and(|t| t.kind == Tok::Punct && t.text(s) == p);
     let mut out = vec![];
     let mut i = 0;
@@ -130,11 +130,16 @@ pub fn context(text: &str, d: Dialect, cursor: usize) -> Option<Context> {
     Some(c)
 }
 
+/// Can a query read from it?
+fn is_table(k: Kind) -> bool {
+    !matches!(k, Kind::Routine | Kind::Trigger)
+}
+
 /// The schema and exact name a reference points to.
 pub fn resolve<'a>(r: &TableRef, schemas: &'a [Schema]) -> Option<(&'a str, &'a str)> {
     let find = |s: &'a Schema| {
-        let o = s.objects.iter().find(|o| o.name == r.name && o.kind != Kind::Routine);
-        o.or_else(|| s.objects.iter().find(|o| o.name.eq_ignore_ascii_case(&r.name) && o.kind != Kind::Routine))
+        let o = s.objects.iter().find(|o| o.name == r.name && is_table(o.kind));
+        o.or_else(|| s.objects.iter().find(|o| o.name.eq_ignore_ascii_case(&r.name) && is_table(o.kind)))
             .map(|o| (s.name.as_str(), o.name.as_str()))
     };
     schemas.iter().filter(|s| r.schema.as_ref().is_none_or(|n| n.eq_ignore_ascii_case(&s.name))).find_map(find)
@@ -184,7 +189,7 @@ pub fn suggest(
         if let Some(t) = c.tables.iter().find(|t| t.alias.as_deref().is_some_and(is) || (t.alias.is_none() && is(&t.name))) {
             cols(t, &mut add);
         } else if let Some(s) = schemas.iter().find(|s| is(&s.name)) {
-            for o in &s.objects {
+            for o in s.objects.iter().filter(|o| o.kind != Kind::Trigger) {
                 add(1, object_kind(o.kind), &o.name, sql::ident(&o.name, d), String::new());
             }
         } else {
@@ -201,7 +206,7 @@ pub fn suggest(
         }
         let table_group = if c.wants_table { 0 } else { 2 };
         for (i, s) in schemas.iter().enumerate() {
-            for o in s.objects.iter().filter(|o| !s.system && !(c.wants_table && o.kind == Kind::Routine)) {
+            for o in s.objects.iter().filter(|o| !s.system && o.kind != Kind::Trigger && !(c.wants_table && o.kind == Kind::Routine)) {
                 // Only the first schema (public, or the MySQL database) is on the search path.
                 let name = sql::ident(&o.name, d);
                 let ins = if i == 0 { name } else { format!("{}.{name}", sql::ident(&s.name, d)) };
@@ -211,7 +216,7 @@ pub fn suggest(
         }
         if !c.prefix.is_empty() && !c.wants_table {
             let lower = c.prefix.chars().next().is_some_and(char::is_lowercase);
-            for k in sql::KEYWORDS {
+            for k in sql::keywords(d) {
                 let k = if lower { k.to_lowercase() } else { k.to_string() };
                 add(3, ItemKind::Keyword, &k, k.clone(), String::new());
             }

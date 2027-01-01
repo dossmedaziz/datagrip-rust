@@ -2,15 +2,17 @@
 
 # Burrow
 
-A small, fast desktop client for **PostgreSQL** and **MySQL / MariaDB**, written in Rust.
-It connects to databases on this machine or on a remote server through an SSH tunnel.
+A small, fast desktop client for **PostgreSQL**, **MySQL / MariaDB** and **SQLite**, written
+in Rust. It connects to databases on this machine or on a remote server through an SSH
+tunnel, and opens SQLite database files.
 It is a native program: no browser engine, no Java, no Electron.
 
 ![A SQL console with the database explorer on the left and query results below](assets/screenshots/console.png)
 
 ## Install
 
-You need Rust 1.96 or newer (<https://rustup.rs>).
+You need Rust 1.96 or newer (<https://rustup.rs>) and a C compiler (`sudo apt install gcc`).
+SQLite itself is built into the program.
 
 ```bash
 ./install.sh
@@ -23,8 +25,9 @@ applications menu. `./install.sh --remove` uninstalls it. To run without install
 cargo run --release
 ```
 
-Exporting and importing whole databases uses the official tools (`pg_dump`, `psql`,
-`mysqldump`, `mysql`). Everything else works without them. To install them:
+Exporting and importing whole PostgreSQL and MySQL databases uses the official tools
+(`pg_dump`, `psql`, `mysqldump`, `mysql`). Everything else, including SQLite, works without
+them. To install them:
 
 ```bash
 sudo apt install postgresql-client mysql-client
@@ -42,12 +45,30 @@ key fingerprint; if the key changes later, the connection is refused.
 ![The new connection form with the SSH tunnel options open](assets/screenshots/ssh.png)
 
 In the sidebar each connection has the logo of its database: an elephant for PostgreSQL, a
-dolphin for MySQL, a seal for MariaDB. MariaDB is recognised the first time you connect. The
+dolphin for MySQL, a seal for MariaDB, a page for SQLite. MariaDB is recognised the first time you connect. The
 dot on the logo is green when connected, amber while connecting and red after an error.
+
+### SQLite
+
+Choose **SQLite** in the form and pick the file with **Browse…**. Any SQLite database works,
+whatever its name ends in. If the file does not exist, Burrow says so, and only creates a new
+database when you tick the box for it.
+
+![A SQLite database with its tables, a query and the result](assets/screenshots/sqlite.png)
+
+- Each value keeps its type when you edit it: a number stays a number, text stays text. Binary
+  data is shown and typed as `0x…`.
+- Tables without a primary key are edited by their row number, shown as the first column.
+- Other programs can use the file at the same time. If one of them is writing, Burrow waits up
+  to 5 seconds and then tells you that the database is locked.
+- Foreign keys are enforced. `PRAGMA foreign_keys=OFF` turns that off for one console.
+- SQLite needs to write to the folder of the file as well. Without that permission, or when a
+  sandbox hands over only the file, the database can be read but not changed.
 
 ## What it does
 
-- **Explorer**: databases, schemas, tables, views, routines, sequences, columns and indexes.
+- **Explorer**: databases, schemas, tables, views, routines, sequences, triggers (SQLite),
+  columns and indexes.
   Right-click to create, rename, truncate or drop. You always see the SQL before it runs.
 - **SQL consoles**: highlighting, suggestions for tables and columns, run the current
   statement, the selection or everything, format like DataGrip, cancel, explain,
@@ -63,7 +84,8 @@ dot on the logo is green when connected, amber while connecting and red after an
   read-only connections; warns before closing with unsaved rows, an open transaction or an
   export or import that is still running.
 
-Rows can be edited only in tables with a primary key (or a unique, non-null key).
+Rows can be edited only in tables with a primary key (or a unique, non-null key). In SQLite
+every ordinary table works.
 
 ![Table data in the light theme, with two edited rows waiting to be saved](assets/screenshots/table.png)
 
@@ -75,10 +97,10 @@ Right-click a database in the sidebar.
 
 ![The export window with the format, what to include and where to save](assets/screenshots/export.png)
 
-| Format | PostgreSQL | MySQL / MariaDB |
-| --- | --- | --- |
-| `.sql` | SQL script | SQL script |
-| `.dump` | Compressed archive, also for `pg_restore` | The same SQL script: there is no other format |
+| Format | PostgreSQL | MySQL / MariaDB | SQLite |
+| --- | --- | --- | --- |
+| `.sql` | SQL script | SQL script | SQL script, also for `sqlite3` |
+| `.dump` | Compressed archive, also for `pg_restore` | The same SQL script: there is no other format | Not offered |
 
 You can include everything, only the structure or only the data. For PostgreSQL, owners and
 permissions are left out unless you tick them, so the file also loads on a server with other
@@ -91,6 +113,8 @@ content, not its name.
   the file has its own `COMMIT`.
 - MySQL / MariaDB: tables with the same names are usually replaced, and what ran before an
   error stays.
+- SQLite: tables that already exist are not replaced. Either the whole file is imported or
+  nothing changes.
 - Only import files you trust, because they can run any SQL.
 - Read-only connections cannot import.
 
@@ -121,7 +145,7 @@ The number in the bottom right corner is what the program is using now. It leave
 program's own code, about 10 MB, which the table below includes. Neither counts the database
 export and import tools, which run next to Burrow.
 
-Measured with the release build on Ubuntu 26.04:
+Measured with version 0.1.0 on Ubuntu 26.04:
 
 | State | Own memory |
 | --- | --- |
@@ -129,6 +153,9 @@ Measured with the release build on Ubuntu 26.04:
 | Connected through SSH, table open | 35 MB |
 | 100,000 rows of 12 columns loaded | 53 MB |
 | After closing that result | 35 MB |
+
+Version 0.2.0, with SQLite built in, uses 35 MB when just started and 38 MB with a SQLite
+database open.
 
 System monitors may show around 100 MB because they also count graphics libraries that are
 shared with other programs.
@@ -148,7 +175,7 @@ shared with other programs.
 cargo test
 ```
 
-The integration tests start PostgreSQL, MySQL, MariaDB and an SSH server in Docker:
+This includes the SQLite tests, which use temporary files. The other integration tests start PostgreSQL, MySQL, MariaDB and an SSH server in Docker:
 
 ```bash
 tests/servers.sh up && tests/servers.sh test; tests/servers.sh down

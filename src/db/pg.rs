@@ -326,7 +326,7 @@ impl Pg {
                 while let Some(m) = s.next().await {
                     if let SimpleQueryMessage::Row(r) = m.map_err(|e| conv(e, &q, prefix))? {
                         let cells: Vec<_> = (0..columns.len()).map(|i| r.get(i)).collect();
-                        sink.row(&cells).map_err(io)?;
+                        sink.row(&cells, &[]).map_err(io)?;
                         n += 1;
                     }
                 }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Burrow
+GenericName=Database Client
+Comment=Work with PostgreSQL, MySQL, MariaDB and SQLite databases
+Exec=burrow-db
+Icon=${SNAP}/meta/gui/burrow.png
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;postgres;postgresql;mysql;mariadb;sqlite;database;ssh;
+StartupWMClass=burrow

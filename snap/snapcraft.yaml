@@ -1,0 +1,89 @@
+# Build it with packaging/build-snap.sh, which hands over only the source and not target.
+name: burrow-db # The name burrow was taken.
+title: Burrow
+base: core26
+version: "0.2.0" # The same as in Cargo.toml, which packaging/build-snap.sh checks.
+summary: Small, fast client for PostgreSQL, MySQL, MariaDB and SQLite
+description: |
+  Burrow is a native desktop client for PostgreSQL, MySQL, MariaDB and SQLite.
+  It connects to databases on your computer, or on a server through an SSH
+  tunnel, and opens SQLite database files.
+
+  - Browse databases, schemas, tables, views, routines and indexes
+  - SQL consoles with highlighting, suggestions and formatting
+  - Edit table data and query results, and save all changes together
+  - Export and import whole databases as .sql or .dump files
+  - Export rows to CSV, JSON or SQL inserts
+  - Asks before risky statements, and has read-only connections
+  - Light and dark themes
+
+  The PostgreSQL and MySQL tools for export and import are included. SQLite
+  needs none.
+
+  **SQLite files.** Burrow can open files in your home folder, except in hidden
+  folders. For files on removable drives, allow it once:
+  `sudo snap connect burrow-db:removable-media`
+
+  **SSH keys.** To log in to SSH servers with the keys in your .ssh folder,
+  allow it once:
+  `sudo snap connect burrow-db:ssh-keys`
+
+  **Remember passwords.** To keep passwords in your system keyring, allow it
+  once. Without this, Burrow asks for them each time:
+  `sudo snap connect burrow-db:password-manager-service`
+
+  Burrow is not made or endorsed by the PostgreSQL, MySQL, MariaDB or SQLite
+  projects.
+icon: snap/gui/burrow.png
+website: https://github.com/dossmedaziz/datagrip-rust
+source-code: https://github.com/dossmedaziz/datagrip-rust
+issues: https://github.com/dossmedaziz/datagrip-rust/issues
+contact: https://github.com/dossmedaziz/datagrip-rust/issues
+
+grade: stable
+confinement: strict
+compression: xz
+
+platforms:
+  amd64:
+
+apps:
+  burrow-db:
+    command: bin/burrow
+    extensions: [gnome]
+    plugs:
+      - home
+      - network
+      - network-bind # The near end of an SSH tunnel is a port on this computer.
+      - removable-media # These three have to be connected by the user.
+      - ssh-keys
+      - password-manager-service
+    environment:
+      PATH: $SNAP/usr/lib/postgresql/18/bin:$SNAP/usr/sbin:$SNAP/usr/bin:$SNAP/sbin:$SNAP/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      BURROW_CONFIG_DIR: $SNAP_USER_COMMON/config
+      # The ssh-keys interface only lets Burrow read the .ssh folder.
+      BURROW_KNOWN_HOSTS: $SNAP_USER_COMMON/known_hosts
+
+parts:
+  burrow:
+    plugin: rust
+    source: .
+    rust-channel: "1.100"
+
+  # The official tools for exporting and importing databases, and a library.
+  tools:
+    plugin: nil
+    stage-packages:
+      - postgresql-client-18
+      - mysql-client-core
+      # Burrow looks for this one on X11, and the GNOME platform does not have it.
+      - libxkbcommon-x11-0
+    prime:
+      - usr/lib/postgresql/18/bin/pg_dump
+      - usr/lib/postgresql/18/bin/pg_restore
+      - usr/lib/postgresql/18/bin/psql
+      - usr/bin/mysql
+      - usr/bin/mysqldump
+      - usr/lib/*/lib*
+      - usr/share/doc/*/copyright
+      - usr/share/mysql*

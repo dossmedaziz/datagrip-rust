@@ -2,7 +2,7 @@
 //! number of rows or columns.
 
 use super::theme::{mono, palette};
-use crate::db::{Column, ResultSet, meta::Change};
+use crate::db::{Column, ResultSet, Stored, meta::Change};
 use eframe::egui::{self, Align2, Event, EventFilter, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -313,7 +313,10 @@ impl Grid<'_> {
                         Cell::Null => ("NULL".into(), p.dim),
                         Cell::Default => ("default".into(), p.dim),
                     };
-                    let right = rs.columns[c].numeric;
+                    let right = match if r < rs.rows() { rs.stored(r, c) } else { Stored::Any } {
+                        Stored::Any | Stored::Null => rs.columns[c].numeric,
+                        k => matches!(k, Stored::Integer | Stored::Real),
+                    };
                     let g = painter.layout_no_wrap(text, font.clone(), color);
                     let gx = if right && g.size().x < rect.width() - PAD * 2.0 { rect.max.x - PAD - g.size().x } else { rect.min.x + PAD };
                     let gp = pos2(gx, rect.center().y - g.size().y / 2.0);

@@ -6,7 +6,7 @@ use super::grid::{Cell, Edits, Grid, GridState, Output as GridOut, selection_tsv
 use super::theme::{Icon, icon, mono, palette, primary};
 use super::{App, Later, Load, TableKey, trim_memory};
 use crate::config::HistoryItem;
-use crate::db::{Error, Output, ResultSet, Session, StmtOutcome, Txn, meta};
+use crate::db::{Error, Output, ResultSet, Session, StmtOutcome, Stored, Txn, lite, meta};
 use crate::export::{self, Format, Writer};
 use crate::sql::{self, Dialect, qualified, quote_ident};
 use eframe::egui::{self, Id, Key, Modifiers, RichText, Sense, Ui, vec2};
@@ -183,7 +183,15 @@ fn rows_as(rs: &ResultSet, ed: &Edits, st: &GridState, f: Format, d: Dialect, ta
     let _ = w.columns(&rs.columns[c0..=c1]);
     for r in r0..=r1.min(ed.rows(rs).saturating_sub(1)) {
         let row: Vec<Option<&str>> = (c0..=c1).map(|c| if let Cell::Text(t) = ed.cell(rs, r, c) { Some(t) } else { None }).collect();
-        let _ = w.row(&row);
+        let kind = |c: usize| {
+            let old = if r < rs.rows() { rs.stored(r, c) } else { Stored::Any };
+            match row[c - c0] {
+                Some(t) if r >= rs.rows() || ed.updates.contains_key(&(r, c)) => lite::entered(t, old, &rs.columns[c].type_name).unwrap_or(Stored::Text),
+                _ => old,
+            }
+        };
+        let kinds: Vec<Stored> = if d == Dialect::Sqlite { (c0..=c1).map(kind).collect() } else { vec![] };
+        let _ = w.row(&row, &kinds);
     }
     w.finish().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
@@ -458,7 +466,7 @@ impl App {
         let Some(first) = c.results.first() else { return };
         // Not the console's own session: a failed lookup would break its open transaction.
         let db = match first.session.database.as_str() {
-            "" if first.session.dialect() == Dialect::Postgres => "postgres".to_string(),
+            "" => first.session.config.default_db().to_string(),
             db => db.to_string(),
         };
         let Some(s) = self.meta_session(&conn, &db) else { return };
@@ -597,7 +605,13 @@ impl App {
                     }
                 });
                 let dbs = self.databases.get(&tab.conn).and_then(|x| x.ok()).cloned().unwrap_or_default();
-                let shown = if tab.db.is_empty() { if conn.database.is_empty() { "default" } else { &conn.database } } else { &tab.db }.to_string();
+                let shown = match (tab.db.as_str(), d) {
+                    ("", Dialect::Sqlite) => conn.default_db(),
+                    ("", _) if conn.database.is_empty() => "default",
+                    ("", _) => &conn.database,
+                    (db, _) => db,
+                }
+                .to_string();
                 let r = ui.add_enabled_ui(idle && txn == Txn::Idle, |ui| {
                     egui::ComboBox::from_id_salt(("db", id)).width(130.0).selected_text(shown).show_ui(ui, |ui| {
                         for x in dbs {
@@ -616,15 +630,7 @@ impl App {
         });
 
         // The catalog used for completion
-        let db = if !tab.db.is_empty() {
-            tab.db.clone()
-        } else if !conn.database.is_empty() {
-            conn.database.clone()
-        } else if d == Dialect::Postgres {
-            "postgres".into()
-        } else {
-            String::new()
-        };
+        let db = if tab.db.is_empty() { conn.default_db().to_string() } else { tab.db.clone() };
         let key = (tab.conn.clone(), db.clone());
         if !db.is_empty() && self.secrets.contains_key(&tab.conn) && !self.schemas.contains_key(&key) {
             self.load_schemas(&tab.conn, &db);
@@ -665,7 +671,9 @@ impl App {
             let text = c.text.get(r.clone()).unwrap_or("").to_string();
             if explain {
                 let text = text.trim_end().trim_end_matches(';').to_string();
-                act.push(Box::new(move |a| a.run_console(id, format!("EXPLAIN {text}"), 0, false)));
+                // Alone, EXPLAIN lists the steps of SQLite's virtual machine.
+                let how = if d == Dialect::Sqlite { "EXPLAIN QUERY PLAN" } else { "EXPLAIN" };
+                act.push(Box::new(move |a| a.run_console(id, format!("{how} {text}"), 0, false)));
             } else {
                 act.push(Box::new(move |a| a.run_console(id, text, r.start, false)));
             }
@@ -806,7 +814,9 @@ impl App {
                         Some(i) => i,
                         None => Arc::new(meta::table(&s, &schema, &name).await?),
                     };
-                    let mut q = format!("SELECT * FROM {}", qualified(&schema, &name, d));
+                    // Without a primary key a SQLite row is told by its number, which `*` leaves out.
+                    let what = info.rowid.as_ref().map_or("*".into(), |r| format!("{0} AS {0}, *", quote_ident(r, d)));
+                    let mut q = format!("SELECT {what} FROM {}", qualified(&schema, &name, d));
                     if !filter.is_empty() {
                         q += &format!(" WHERE {filter}\n");
                     }
@@ -969,7 +979,8 @@ impl App {
             if ui.add_enabled(editable, egui::Button::new("Add row")).clicked() {
                 t.edits.inserted.push(vec![None; t.rs.columns.len()]);
                 let r = t.edits.rows(&t.rs) - 1;
-                t.grid.select(r, 0);
+                // Not on the row number, which nobody types
+                t.grid.select(r, usize::from(info.rowid.is_some()));
             }
             if ui.add_enabled(editable && t.grid.sel.is_some(), egui::Button::new("Delete rows")).clicked()
                 && let Some(((a, b), _)) = t.grid.range()
@@ -1072,12 +1083,16 @@ impl App {
         if t.loaded {
             let first = t.offset;
             let sort = t.order.as_ref().map(|(c, d)| (c.as_str(), *d));
-            let g = Grid { rs: &t.rs, edits: &t.edits, editable, locked: &[], first_row: first, sort, sortable: idle && clean };
+            // Generated columns are refused below, with the reason.
+            let locked = [info.rowid.is_some()];
+            let g = Grid { rs: &t.rs, edits: &t.edits, editable, locked: &locked, first_row: first, sort, sortable: idle && clean };
             let (resp, out) = g.show(ui, Id::unique(("data", id)), &mut t.grid);
             let GridOut { sort, commits, open, delete_rows } = out;
             for (r, c, v) in commits {
                 let n = &t.rs.columns[c].name;
-                if info.columns.iter().any(|x| &x.name == n && x.generated) {
+                if c == 0 && info.rowid.is_some() {
+                    act.push(Box::new(move |a| a.toast_err("The row number is given by SQLite and cannot be changed here")));
+                } else if info.columns.iter().any(|x| &x.name == n && x.generated) {
                     let n = n.clone();
                     act.push(Box::new(move |a| a.toast_err(format!("{n} is computed by the database and cannot be changed"))));
                 } else if !t.edits.deleted.contains(&r) {
@@ -1099,7 +1114,7 @@ impl App {
             }
             let value = |t: &TableTab, r: usize, c: usize| {
                 let text = if let Cell::Text(x) = t.edits.cell(&t.rs, r, c) { x.to_string() } else { String::new() };
-                Dialog::Value { title: t.rs.columns[c].name.clone(), text, target: editable.then_some((id, r, c)) }
+                Dialog::Value { title: t.rs.columns[c].name.clone(), text, target: (editable && locked.get(c) != Some(&true)).then_some((id, r, c)) }
             };
             if let Some((r, c)) = open {
                 let v = value(t, r, c);
@@ -1121,7 +1136,7 @@ impl App {
                 if r < t.rs.rows() && clean && ui.button("Show only rows with this value").clicked() {
                     let q = quote_ident(&col.name, d);
                     let v = t.rs.get(r, c);
-                    let cond = v.map_or(format!("{q} IS NULL"), |_| format!("{q} = {}", export::literal(v, &col, d)));
+                    let cond = v.map_or(format!("{q} IS NULL"), |_| format!("{q} = {}", export::literal(v, &col, t.rs.stored(r, c), d)));
                     t.filter = if t.filter.trim().is_empty() { cond } else { format!("({}) AND {cond}", t.filter) };
                     t.filter_input = t.filter.clone();
                     t.offset = 0;
@@ -1139,7 +1154,7 @@ impl App {
                         .zip(&fk.ref_columns)
                         .filter_map(|(a, b)| {
                             let i = t.rs.columns.iter().position(|c| &c.name == a)?;
-                            Some(format!("{} = {}", quote_ident(b, d), export::literal(Some(t.rs.get(r, i)?), &t.rs.columns[i], d)))
+                            Some(format!("{} = {}", quote_ident(b, d), export::literal(Some(t.rs.get(r, i)?), &t.rs.columns[i], t.rs.stored(r, i), d)))
                         })
                         .collect();
                     if conds.len() == fk.columns.len() {
@@ -1154,7 +1169,7 @@ impl App {
                     if ui.button("Set NULL").clicked() {
                         if let Some(((r0, r1), (c0, c1))) = t.grid.range() {
                             for r in r0..=r1 {
-                                for c in c0..=c1 {
+                                for c in (c0..=c1).filter(|&c| locked.get(c) != Some(&true)) {
                                     t.edits.set(&t.rs, r, c, None);
                                 }
                             }

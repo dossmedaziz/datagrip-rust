@@ -100,6 +100,7 @@ pub enum Icon {
     Column,
     Key,
     Index,
+    Trigger,
     Console,
 }
 
@@ -163,6 +164,12 @@ pub fn icon(p: &egui::Painter, center: Pos2, i: Icon, col: Color32) {
             for (k, w) in [12.0, 9.0, 6.0, 3.0].into_iter().enumerate() {
                 line(at(0.0, 1.0 + 3.0 * k as f32), at(w, 1.0 + 3.0 * k as f32));
             }
+        }
+        Icon::Trigger => {
+            p.add(egui::Shape::closed_line(
+                vec![at(7.0, 0.0), at(2.0, 6.2), at(5.6, 6.2), at(4.6, 11.0), at(10.0, 4.6), at(6.3, 4.6)],
+                s,
+            ));
         }
         Icon::Console => {
             p.rect_stroke(r, 1.0, s, StrokeKind::Middle);

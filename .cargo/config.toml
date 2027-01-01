@@ -1,0 +1,3 @@
+# The bundled SQLite leaves sqrt(), log() and the like out unless asked.
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS"

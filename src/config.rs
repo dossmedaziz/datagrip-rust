@@ -51,6 +51,8 @@ pub struct ConnConfig {
     pub port: u16,
     pub user: String,
     pub database: String,
+    /// SQLite: the full path of the database. Nothing about servers applies then.
+    pub file: String,
     pub tls: TlsMode,
     pub ca_path: String,
     pub ssh: SshConfig,
@@ -68,6 +70,7 @@ impl Default for ConnConfig {
             port: 5432,
             user: "postgres".into(),
             database: String::new(),
+            file: String::new(),
             tls: TlsMode::Prefer,
             ca_path: String::new(),
             ssh: SshConfig::default(),
@@ -79,7 +82,22 @@ impl Default for ConnConfig {
 
 impl ConnConfig {
     pub fn title(&self) -> String {
-        if self.name.trim().is_empty() { format!("{}@{}", self.user, self.host) } else { self.name.clone() }
+        if !self.name.trim().is_empty() {
+            self.name.clone()
+        } else if self.dialect == Dialect::Sqlite {
+            std::path::Path::new(self.file.trim()).file_name().unwrap_or_default().to_string_lossy().into_owned()
+        } else {
+            format!("{}@{}", self.user, self.host)
+        }
+    }
+
+    /// The database in use when none was chosen. Empty for a MySQL server as a whole.
+    pub fn default_db(&self) -> &str {
+        match self.dialect {
+            Dialect::Sqlite => "main",
+            Dialect::Postgres if self.database.trim().is_empty() => "postgres",
+            _ => self.database.trim(),
+        }
     }
 }
 
@@ -134,6 +152,25 @@ pub struct HistoryItem {
     pub sql: String,
     pub ok: bool,
     pub ms: u64,
+}
+
+/// The name in the Snap Store, where `burrow` was taken.
+pub const SNAP: &str = "burrow-db";
+
+/// Whether this is the snap, which may only see what its user allows.
+pub fn in_snap() -> bool {
+    std::env::var_os("SNAP_NAME").is_some_and(|n| n == SNAP)
+}
+
+/// The user's own home folder. In a snap, `HOME` is a folder of the snap itself.
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("SNAP_REAL_HOME").filter(|h| in_snap() && !h.is_empty()).map(PathBuf::from).or_else(dirs::home_dir)
+}
+
+pub fn downloads() -> Option<PathBuf> {
+    // The snap's own settings for these folders can point into the snap.
+    let real = || home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(home);
+    if in_snap() { dirs::download_dir().filter(|d| home().is_some_and(|h| d.starts_with(&h) && !d.starts_with(h.join("snap")))).or_else(real) } else { dirs::download_dir() }
 }
 
 pub fn dir() -> PathBuf {

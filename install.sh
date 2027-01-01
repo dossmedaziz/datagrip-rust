@@ -31,7 +31,7 @@ cat > "$entry" <<D
 [Desktop Entry]
 Type=Application
 Name=Burrow
-Comment=PostgreSQL and MySQL client
+Comment=PostgreSQL, MySQL and SQLite client
 Exec=$bin
 Icon=burrow
 Categories=Development;Database;

@@ -282,7 +282,7 @@ impl My {
                 nulls[i] = !render(row.as_ref(i).unwrap_or(&Value::NULL), c, &mut bufs[i]);
             }
             let cells: Vec<Option<&str>> = bufs.iter().zip(&nulls).map(|(b, null)| (!null).then_some(b.as_str())).collect();
-            sink.row(&cells).map_err(io)?;
+            sink.row(&cells, &[]).map_err(io)?;
             n += 1;
         }
         Ok(n)

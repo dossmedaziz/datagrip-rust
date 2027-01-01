@@ -45,7 +45,7 @@ pub(crate) type TableKey = (String, String, String, String);
 pub struct App {
     pub(crate) ctx: egui::Context,
     logo: egui::TextureHandle,
-    /// PostgreSQL, MySQL and MariaDB, side by side.
+    /// PostgreSQL, MySQL, MariaDB and SQLite, side by side.
     pub(crate) db_logos: egui::TextureHandle,
     rt: Option<tokio::runtime::Runtime>,
     tx: mpsc::Sender<Later>,
@@ -231,6 +231,11 @@ impl App {
             return then(self);
         }
         let Some(c) = self.conn(id) else { return };
+        if c.dialect == Dialect::Sqlite {
+            // A file has no password.
+            self.secrets.insert(id.into(), Secrets::default());
+            return then(self);
+        }
         if !c.save_password {
             self.ask_password(&c, None, Box::new(then));
             return;
@@ -261,13 +266,14 @@ impl App {
     }
 
     pub(crate) fn set_secrets(&mut self, c: &ConnConfig, s: Secrets) {
-        if c.save_password {
+        if c.save_password && c.dialect != Dialect::Sqlite {
             let (id, v) = (c.id.clone(), s.clone());
             self.blocking(
                 move || keyring_store::save(&id, &v),
                 |a, r| {
                     if let Err(e) = r {
-                        a.toast_err(format!("The password could not be stored in the system keyring and will be asked again next time: {e}"));
+                        let fix = if config::in_snap() { format!(". To allow it, run in a terminal: sudo snap connect {}:password-manager-service", config::SNAP) } else { String::new() };
+                        a.toast_err(format!("The password could not be stored in the system keyring and will be asked again next time: {e}{fix}"));
                     }
                 },
             );
@@ -283,7 +289,7 @@ impl App {
             if let Error::UnknownHostKey(p) = e {
                 self.dialog = Some(Dialog::HostKey { prompt: p, then: Some(Box::new(retry)) });
             } else if needs_login(&e)
-                && let Some(c) = self.conn(id)
+                && let Some(c) = self.conn(id).filter(|c| c.dialect != Dialect::Sqlite)
             {
                 self.ask_password(&c, Some(msg.clone()), Box::new(retry));
             }
@@ -297,10 +303,10 @@ impl App {
         Some(Session::new(c, s, db, found_rows, self.tunnels.clone()))
     }
 
-    /// The shared browsing session. MySQL needs one per server, PostgreSQL one per database.
+    /// The shared browsing session. MySQL and SQLite need one per connection, PostgreSQL one per database.
     pub(crate) fn meta_session(&mut self, id: &str, db: &str) -> Option<Arc<Session>> {
         let c = self.conn(id)?;
-        let db = if c.dialect == Dialect::MySql { "" } else { db };
+        let db = if c.dialect == Dialect::Postgres { db } else { "" };
         let key = (id.to_string(), db.to_string());
         if let Some(s) = self.meta.get(&key) {
             return Some(s.clone());
@@ -322,11 +328,12 @@ impl App {
 
     pub(crate) fn load_databases(&mut self, id: &str) {
         let Some(s) = self.meta_session(id, "") else { return };
-        self.databases.insert(id.into(), Load::Loading);
+        let refresh = matches!(self.databases.insert(id.into(), Load::Loading), Some(Load::Ok(_)));
         let id = id.to_string();
         self.spawn(async move {
             let r = meta::databases(&s).await;
             let maria = if r.is_ok() { meta::is_mariadb(&s).await.ok() } else { None };
+            let warning = if r.is_ok() && !refresh { s.warning().await } else { None };
             Box::new(move |a: &mut App| match r {
                 Ok(d) => {
                     // Go straight to the tables the user most likely wants.
@@ -347,6 +354,9 @@ impl App {
                         a.touch();
                     }
                     a.databases.insert(id, Load::Ok(d));
+                    if let Some(w) = warning {
+                        a.toast_err(w);
+                    }
                 }
                 Err(e) => {
                     let k = id.clone();
@@ -449,7 +459,9 @@ impl App {
         self.disconnect(&c.id);
         let id = c.id.clone();
         self.set_secrets(&c, s);
-        if !c.save_password {
+        // A connection that was always a file never had a password.
+        let had = self.conn(&id).is_some_and(|old| old.dialect != Dialect::Sqlite);
+        if !c.save_password || (had && c.dialect == Dialect::Sqlite) {
             // Remove what an earlier version of this connection stored.
             let id = id.clone();
             self.blocking(move || drop(keyring_store::delete(&id)), |_, _| {});
@@ -463,6 +475,7 @@ impl App {
     }
 
     pub(crate) fn remove_conn(&mut self, id: &str) {
+        let file = self.conn(id).is_some_and(|c| c.dialect == Dialect::Sqlite);
         self.disconnect(id);
         self.tabs.retain(|t| t.conn != id);
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
@@ -471,7 +484,9 @@ impl App {
         self.write_conns();
         self.touch();
         let id = id.to_string();
-        self.blocking(move || drop(keyring_store::delete(&id)), |_, _| {});
+        if !file {
+            self.blocking(move || drop(keyring_store::delete(&id)), |_, _| {});
+        }
     }
 
     fn write_conns(&mut self) {
@@ -638,7 +653,7 @@ impl App {
             if let Some(t) = self.tabs.get(self.active)
                 && let Some(c) = self.conns.iter().find(|c| c.id == t.conn)
             {
-                ui.label(egui::RichText::new(format!("{} / {}", c.title(), if t.db.is_empty() { "default" } else { &t.db })).color(p.dim));
+                ui.label(egui::RichText::new(format!("{} / {}", c.title(), match (t.db.as_str(), c.dialect) { ("", Dialect::Sqlite) => c.default_db(), ("", _) => "default", (db, _) => db })).color(p.dim));
                 if c.read_only {
                     ui.colored_label(p.amber, "read-only");
                 }
@@ -718,7 +733,7 @@ impl App {
             ui.add_space(4.0);
             let dim = theme::palette(ui).dim;
             if self.conns.is_empty() {
-                ui.colored_label(dim, "PostgreSQL or MySQL, on this machine or through SSH.");
+                ui.colored_label(dim, "PostgreSQL or MySQL, on this machine or through SSH, or a SQLite file.");
                 ui.add_space(12.0);
                 if theme::primary(ui, true, "+ Connection").clicked() {
                     self.dialog = Some(Dialog::edit(ConnConfig::default(), Secrets::default(), true));
@@ -813,6 +828,8 @@ impl eframe::App for App {
             self.tabs.clear();
             self.meta.clear();
         }
+        // SQLite then removes the files it keeps next to open databases.
+        crate::db::lite::wait_closed(Duration::from_millis(1500));
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_millis(500));
         }

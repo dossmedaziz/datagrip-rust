@@ -82,7 +82,7 @@ fn highlight(text: &str, d: Dialect, dark: bool, error: Option<&Range<usize>>) -
     for t in sql::tokenize(text, d) {
         put(last..t.start, p.text);
         let color = match t.kind {
-            Tok::Word if sql::is_keyword(t.text(text)) => p.keyword,
+            Tok::Word if sql::is_keyword(t.text(text), d) => p.keyword,
             Tok::Str => p.string,
             Tok::Number => p.number,
             Tok::Comment => p.dim,

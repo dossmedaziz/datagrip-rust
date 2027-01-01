@@ -69,18 +69,20 @@ pub(crate) fn drop_sql(d: Dialect, schema: &str, o: &Object) -> String {
         (Kind::Foreign, _) => format!("DROP FOREIGN TABLE {full}"),
         (Kind::Sequence, _) => format!("DROP SEQUENCE {full}"),
         (Kind::Routine, Dialect::Postgres) => format!("DROP ROUTINE {full}({})", o.info),
-        (Kind::Routine, Dialect::MySql) => format!("DROP {} {full}", o.info),
+        (Kind::Routine, _) => format!("DROP {} {full}", o.info),
+        (Kind::Trigger, _) => format!("DROP TRIGGER {full}"),
     }
 }
 
 /// In the order of the logos in assets/databases.png.
-const KINDS: [&str; 3] = ["PostgreSQL", "MySQL", "MariaDB"];
+const KINDS: [&str; 4] = ["PostgreSQL", "MySQL", "MariaDB", "SQLite"];
 
 impl App {
     fn kind(&self, c: &ConnConfig) -> usize {
         match c.dialect {
             Dialect::Postgres => 0,
             Dialect::MySql => 1 + self.state.mariadb.contains(&c.id) as usize,
+            Dialect::Sqlite => 3,
         }
     }
 
@@ -124,7 +126,7 @@ impl App {
                     // connection, PostgreSQL needs a new one, so leave that to the user.
                     let system = ["mysql", "sys", "information_schema", "performance_schema"].contains(&db.as_str());
                     match (loaded, c.dialect) {
-                        (None, Dialect::MySql) if !system => {
+                        (None, Dialect::MySql | Dialect::Sqlite) if !system => {
                             need_schemas.push((c.id.clone(), db.clone()));
                             continue;
                         }
@@ -167,11 +169,12 @@ impl App {
                         }
                         depth = 3;
                     }
-                    let groups: [(&str, &[Kind], Icon); 4] = [
+                    let groups: [(&str, &[Kind], Icon); 5] = [
                         ("tables", &[Kind::Table, Kind::Foreign], Icon::Table),
                         ("views", &[Kind::View, Kind::MatView], Icon::View),
                         ("routines", &[Kind::Routine], Icon::Function),
                         ("sequences", &[Kind::Sequence], Icon::Sequence),
+                        ("triggers", &[Kind::Trigger], Icon::Trigger),
                     ];
                     if s.objects.is_empty() {
                         out.push(note(&sp, depth, "No tables yet", false, db));
@@ -189,8 +192,12 @@ impl App {
                         }
                         for o in items {
                             let op = format!("{gp}/{}{}", o.name, o.oid);
-                            let has_cols = !matches!(o.kind, Kind::Routine | Kind::Sequence);
-                            let detail = if o.kind == Kind::Routine { o.info.clone() } else { size(o.bytes) };
+                            let has_cols = !matches!(o.kind, Kind::Routine | Kind::Sequence | Kind::Trigger);
+                            let detail = match o.kind {
+                                Kind::Routine => o.info.clone(),
+                                Kind::Trigger => format!("on {}", o.info),
+                                _ => size(o.bytes),
+                            };
                             out.push(row(op.clone(), depth + 1, &o.name, detail, Some(ic), has_cols, db, Node::Object(s.name.clone(), o.clone())));
                             if !has_cols || !open(&op) {
                                 continue;
@@ -261,9 +268,10 @@ impl App {
                 };
                 let mut tx = x + 10.0;
                 if let Node::Conn(c) = &r.node {
-                    let k = self.kind(c) as f32 / 3.0;
+                    let n = KINDS.len() as f32;
+                    let k = self.kind(c) as f32 / n;
                     let at = Rect::from_center_size(pos2(x + 18.0, y), vec2(21.0, 21.0));
-                    painter.image(self.db_logos.id(), at, Rect::from_min_max(pos2(k, 0.0), pos2(k + 1.0 / 3.0, 1.0)), Color32::WHITE);
+                    painter.image(self.db_logos.id(), at, Rect::from_min_max(pos2(k, 0.0), pos2(k + 1.0 / n, 1.0)), Color32::WHITE);
                     // Whether it is connected, on the corner of the logo
                     let dot = match self.databases.get(&c.id) {
                         Some(Load::Ok(_)) => Some(p.green),
@@ -315,7 +323,7 @@ impl App {
                 {
                     let (c, d, s, o) = (r.conn.clone(), r.db.clone(), s.clone(), o.clone());
                     act = Some(Box::new(move |a| match o.kind {
-                        Kind::Routine | Kind::Sequence => a.show_ddl(&c, &d, &s, &o),
+                        Kind::Routine | Kind::Sequence | Kind::Trigger => a.show_ddl(&c, &d, &s, &o),
                         _ => a.open_table(&c, &d, &s, &o.name, String::new()),
                     }));
                 }
@@ -355,8 +363,10 @@ impl App {
                     item!("New console", move |a| a.open_console(&c, "", None, String::new()));
                     let i = id.clone();
                     item!("Refresh", move |a| a.refresh_all(&i));
-                    let q = if d == Dialect::Postgres { "CREATE DATABASE new_database" } else { "CREATE DATABASE new_database CHARACTER SET utf8mb4" };
-                    item!("Create database…", run("Create database".into(), q.into(), false, None));
+                    if d != Dialect::Sqlite {
+                        let q = if d == Dialect::Postgres { "CREATE DATABASE new_database" } else { "CREATE DATABASE new_database CHARACTER SET utf8mb4" };
+                        item!("Create database…", run("Create database".into(), q.into(), false, None));
+                    }
                     let i = id.clone();
                     item!("Disconnect", move |a| {
                         a.disconnect(&i);
@@ -376,11 +386,16 @@ impl App {
                     n.name = format!("{} copy", x.title());
                     a.dialog = Some(Dialog::edit(n, Default::default(), true));
                 });
-                let t = cfg.title();
+                let (t, file) = (cfg.title(), d == Dialect::Sqlite);
                 item!("Remove…", move |a| {
                     a.dialog = Some(Dialog::Confirm {
                         title: format!("Remove {t}?"),
-                        text: "The saved connection, its password and its open tabs are removed. The database itself is not touched.".into(),
+                        text: if file {
+                            "The saved connection and its open tabs are removed. The database file is not touched."
+                        } else {
+                            "The saved connection, its password and its open tabs are removed. The database itself is not touched."
+                        }
+                        .into(),
                         button: "Remove".into(),
                         then: Some(Box::new(move |a| a.remove_conn(&id))),
                     })
@@ -400,12 +415,21 @@ impl App {
                 }
                 ui.separator();
                 let (c1, d1) = (c.clone(), db.clone());
-                item!("Export database…", move |a| a.dialog = Some(Dialog::dump(c1, d1, d, false)));
+                // Every SQLite database is called main.
+                let name = match self.conn(&c) {
+                    Some(c) if d == Dialect::Sqlite => c.title(),
+                    _ => db.clone(),
+                };
+                let n1 = name.clone();
+                item!("Export database…", move |a| a.dialog = Some(Dialog::dump(c1, d1, n1, d, false)));
                 if self.conn(&c).is_some_and(|c| !c.read_only) {
                     let (c1, d1) = (c.clone(), db.clone());
-                    item!("Import .sql or .dump…", move |a| {
-                        a.dialog = Some(Dialog::dump(c1, d1, d, true));
+                    item!(if d == Dialect::Sqlite { "Import .sql…" } else { "Import .sql or .dump…" }, move |a| {
+                        a.dialog = Some(Dialog::dump(c1, d1, name, d, true));
                     });
+                }
+                if d == Dialect::Sqlite {
+                    return out; // deleting a file is left to the file manager
                 }
                 ui.separator();
                 let q = format!("DROP DATABASE {}", quote_ident(&db, d));
@@ -425,7 +449,7 @@ impl App {
             }
             Node::Object(s, o) => {
                 let full = qualified(s, &o.name, d);
-                let data = !matches!(o.kind, Kind::Routine | Kind::Sequence);
+                let data = !matches!(o.kind, Kind::Routine | Kind::Sequence | Kind::Trigger);
                 if data {
                     let (c1, d1, s1, n) = (c.clone(), db.clone(), s.clone(), o.name.clone());
                     item!("Open data", move |a| a.open_table(&c1, &d1, &s1, &n, String::new()));
@@ -443,14 +467,21 @@ impl App {
                 ui.separator();
                 if o.kind == Kind::Table {
                     item!("Add column…", run(format!("Add a column to {}", o.name), format!("ALTER TABLE {full} ADD COLUMN new_column text"), false, None));
-                    item!("Add index…", run(format!("Add an index to {}", o.name), format!("CREATE INDEX {} ON {full} (column_name)", quote_ident(&format!("{}_idx", o.name), d)), false, None));
+                    let index = format!("{}_idx", o.name);
+                    let q = match d {
+                        // Here the schema belongs to the name of the index.
+                        Dialect::Sqlite => format!("CREATE INDEX {} ON {} (column_name)", qualified(s, &index, d), quote_ident(&o.name, d)),
+                        _ => format!("CREATE INDEX {} ON {full} (column_name)", quote_ident(&index, d)),
+                    };
+                    item!("Add index…", run(format!("Add an index to {}", o.name), q, false, None));
                     let to = quote_ident(&format!("{}_new", o.name), d);
                     let q = match d {
-                        Dialect::Postgres => format!("ALTER TABLE {full} RENAME TO {to}"),
+                        Dialect::Postgres | Dialect::Sqlite => format!("ALTER TABLE {full} RENAME TO {to}"),
                         Dialect::MySql => format!("RENAME TABLE {full} TO {}.{to}", quote_ident(s, d)),
                     };
                     item!("Rename…", run(format!("Rename {}", o.name), q, false, None));
-                    item!("Truncate…", run(format!("Remove every row of {}", o.name), format!("TRUNCATE TABLE {full}"), true, None));
+                    let q = if d == Dialect::Sqlite { format!("DELETE FROM {full}") } else { format!("TRUNCATE TABLE {full}") };
+                    item!("Truncate…", run(format!("Remove every row of {}", o.name), q, true, None));
                 }
                 item!("Drop…", run(format!("Drop {}", o.name), drop_sql(d, s, o), true, None));
             }
@@ -470,7 +501,9 @@ impl App {
         let c = c.clone();
         // Load the stored password first so saving does not erase it.
         let show = |c: &ConnConfig, s| Dialog::edit(c.clone(), s, false);
-        if let Some(s) = self.secrets.get(&c.id) {
+        if c.dialect == Dialect::Sqlite {
+            self.dialog = Some(show(&c, Default::default()));
+        } else if let Some(s) = self.secrets.get(&c.id) {
             self.dialog = Some(show(&c, s.clone()));
         } else {
             let id = c.id.clone();

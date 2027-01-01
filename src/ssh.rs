@@ -29,7 +29,7 @@ pub struct HostKeyPrompt {
 fn known_hosts() -> PathBuf {
     std::env::var_os("BURROW_KNOWN_HOSTS")
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".ssh/known_hosts")))
+        .or_else(|| crate::config::home().map(|h| h.join(".ssh/known_hosts")))
         .unwrap_or_default()
 }
 
@@ -87,7 +87,7 @@ impl client::Handler for Verifier {
 }
 
 fn expand(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), dirs::home_dir()) {
+    match (path.strip_prefix("~/"), crate::config::home()) {
         (Some(rest), Some(h)) => h.join(rest),
         _ => PathBuf::from(path),
     }
@@ -152,6 +152,11 @@ async fn authenticate(h: &mut Handle<Verifier>, cfg: &SshConfig, secret: &str) -
             let path = expand(cfg.key_path.trim());
             let pass = (!secret.is_empty()).then_some(secret);
             let key = keys::load_secret_key(&path, pass).map_err(|e| match e {
+                keys::Error::IO(e) if e.kind() == std::io::ErrorKind::PermissionDenied && crate::config::in_snap() => Error::msg(format!(
+                    "SSH: Burrow is not allowed to read {} yet. Run this once in a terminal, then try again:\nsudo snap connect {}:ssh-keys",
+                    path.display(),
+                    crate::config::SNAP
+                )),
                 keys::Error::KeyIsEncrypted => Error::msg(format!("SSH: {} needs its passphrase", path.display())),
                 e if pass.is_some() => Error::msg(format!("SSH: cannot open {} (wrong passphrase?): {e}", path.display())),
                 e => Error::msg(format!("SSH: cannot read private key {}: {e}", path.display())),
